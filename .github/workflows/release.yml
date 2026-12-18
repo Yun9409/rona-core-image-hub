@@ -1,0 +1,32 @@
+name: Build & Release rona-core-image-hub
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - run: npm install --legacy-peer-deps --no-audit --no-fund
+      - run: npm run build
+      - name: Pack tarball & publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          TGZ=$(npm pack --silent | tail -n 1)
+          mv "$TGZ" "rona-core-image-hub-1.0.0.tgz"
+          sha256sum "rona-core-image-hub-1.0.0.tgz" > SHA256SUMS.txt
+          gh release create "$TAG" "rona-core-image-hub-1.0.0.tgz" SHA256SUMS.txt --title "rona-core-image-hub $TAG" --notes "Prebuilt TypeScript ESM package @rona/core-image-hub." ||           gh release upload "$TAG" "rona-core-image-hub-1.0.0.tgz" SHA256SUMS.txt --clobber

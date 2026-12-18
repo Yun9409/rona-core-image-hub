@@ -1,0 +1,1356 @@
+export interface PluginListenerHandle { remove: () => Promise<void>; }
+import type {
+  EngineSettings,
+  MlKitFeatureAvailabilityStatus,
+  MlKitGenAiFeatureId,
+  MlKitRewriteTone,
+} from './types/studio';
+
+export interface ThermalSensorReading {
+  name: string;
+  label: string;
+  category: 'chip' | 'skin' | 'battery' | 'other';
+  tempC: number;
+}
+
+export interface DeviceHardwareMetrics {
+  totalRamGB: number;
+  usedRamGB: number;
+  freeRamGB: number;
+  kernelAvailGB?: number;
+  amAvailGB?: number;
+  reclaimableCacheGB?: number;
+  ramUsagePercent: number;
+  appRamMB?: number;
+  lowMemory?: boolean;
+  androidSdkInt?: number;
+  cpuCores: number;
+  primaryTempC: number;
+  primaryTempLabel: string;
+  primaryTempSource: 'chip' | 'skin' | 'battery' | 'other' | 'none';
+  chipTempC: number;
+  chipTempLabel?: string;
+  batteryTempC: number;
+  thermalStatus: number;
+  thermalHeadroom: number;
+  thermalSensors: ThermalSensorReading[];
+  llamaRunning?: boolean;
+  llamaLoadedModel?: string;
+  liteRtLoaded?: boolean;
+  liteRtLoadedModel?: string;
+}
+
+export interface CleanupMemoryResult extends DeviceHardwareMetrics {
+  ok: boolean;
+  freedMB: number;
+  beforeUsedGB: number;
+  afterUsedGB: number;
+  sweptAppsCount?: number;
+  osRestrictedOtherApps?: boolean;
+  usedRootKill?: boolean;
+  stoppedEngines: string[];
+}
+
+export interface OnDeviceEngineStatus {
+  hasLlamaBinary: boolean;
+  hasLiteRtEngine: boolean;
+  llamaBinaryPath: string;
+  nativeLibDir: string;
+  hasAllFilesAccess: boolean;
+  llamaRunning: boolean;
+  llamaLoadedModel: string;
+  llamaLoadedPath: string;
+  llamaLoadedMmprojPath?: string;
+  llamaLoadedDraftPath?: string;
+  llamaHasVision?: boolean;
+  llamaSpecNgramSupported?: boolean;
+  llamaSpecNgramType?: string;
+  llamaSpecNgramActive?: boolean;
+  llamaExtraArgsFallback?: boolean;
+  llamaDraftFallback?: boolean;
+  llamaActiveBackend?: string;
+  llamaBackendKind?: string;
+  llamaFallbackReason?: string;
+  llamaContextSize?: number;
+  llamaRequestedContextSize?: number;
+  llamaThreads?: number;
+  llamaThreadsBatch?: number;
+  llamaBatchSize?: number;
+  llamaUbatchSize?: number;
+  llamaLogTail?: string;
+  llamaBaseUrl: string;
+  liteRtLoaded: boolean;
+  liteRtLoadedModel: string;
+  liteRtLoadedPath: string;
+  liteRtBackend: string;
+  liteRtMaxTokens?: number;
+  liteRtRequestedMaxTokens?: number;
+  liteRtContextFallbackApplied?: boolean;
+  liteRtContextFallbackReason?: string;
+  liteRtHasVision?: boolean;
+  liteRtSpeculative?: boolean;
+  aiCoreLoaded?: boolean;
+  aiCoreModelName?: string;
+  aiCoreTokenLimit?: number;
+  localApiToken?: string;
+  sdHasHexagon?: boolean;
+  sdDetectedHtpDevices?: string[];
+  sdHexagonArch?: number;
+  hasSdBinary?: boolean;
+  sdBinaryPath?: string;
+  hasSdCliBinary?: boolean;
+  sdCliBinaryPath?: string;
+  sdRunning?: boolean;
+  sdLoadedModel?: string;
+  sdBaseUrl?: string;
+  sdActiveBackend?: string;
+  sdFallbackReason?: string;
+  sdDiagSummary?: string;
+  sdLoadedComponents?: string;
+  sdStage?: string;
+  sdLastLog?: string;
+  sdExitCode?: number;
+  sdCrashReason?: string;
+  sdLogTail?: string;
+  localSdApiToken?: string;
+  freeStorageGB: number;
+  totalStorageGB: number;
+  freeRamGB: number;
+  usedRamGB?: number;
+  totalRamGB: number;
+  kernelAvailGB?: number;
+  amAvailGB?: number;
+  reclaimableCacheGB?: number;
+  ramUsagePercent?: number;
+  appRamMB?: number;
+  lowMemory?: boolean;
+  androidSdkInt?: number;
+  cpuCores: number;
+  primaryTempC?: number;
+  primaryTempLabel?: string;
+  primaryTempSource?: 'chip' | 'skin' | 'battery' | 'other' | 'none';
+  chipTempC?: number;
+  chipTempLabel?: string;
+  batteryTempC?: number;
+  thermalStatus?: number;
+  thermalHeadroom?: number;
+  thermalSensors?: ThermalSensorReading[];
+}
+
+export interface ScannedLocalFile {
+  path: string;
+  name: string;
+  sizeBytes: number;
+  folder: string;
+  category?: 'llm' | 'image' | 'lora' | 'vae' | 'encoder';
+}
+
+export interface PickedLocalFile {
+  path: string;
+  name: string;
+  sizeBytes: number;
+  copied?: boolean;
+}
+
+export type SdVaultCategory = 'checkpoints' | 'loras' | 'vae' | 'encoders';
+
+export interface PickedSdVaultFile {
+  path: string;
+  name: string;
+  sizeBytes: number;
+  category: SdVaultCategory;
+  copied: boolean;
+  inVault?: boolean;
+  safetensorsMetadataJson?: string;
+  extractedTriggers?: string[];
+  extractedBaseModel?: string;
+}
+
+export interface VaultJunkFileEntry {
+  path: string;
+  name: string;
+  sizeBytes: number;
+  reason: 'temp_part' | 'unconverted_original' | 'orphan';
+}
+
+export interface VaultStorageInspectionResult {
+  ok: boolean;
+  totalVaultBytes: number;
+  llmVaultBytes: number;
+  sdVaultBytes: number;
+  junkTotalBytes: number;
+  junkFiles: VaultJunkFileEntry[];
+  llmFiles: Array<{ path: string; name: string; sizeBytes: number }>;
+}
+
+export interface SdVaultFileEntry {
+  path: string;
+  name: string;
+  sizeBytes: number;
+  category: SdVaultCategory;
+}
+
+export interface StartLlamaParams {
+  modelPath: string;
+  port?: number;
+  contextSize?: number;
+  threads?: number;
+  threadsBatch?: number;
+  batchSize?: number;
+  ubatchSize?: number;
+  nGpuLayers?: number;
+  kvCacheTypeK?: string;
+  kvCacheTypeV?: string;
+  flashAttn?: 'auto' | 'on' | 'off';
+  useMmap?: boolean;
+  useMlock?: boolean;
+  contextShift?: boolean;
+  useJinja?: boolean;
+  chatTemplateMode?: string;
+  customChatTemplate?: string;
+  ropeFreqBase?: number;
+  ropeFreqScale?: number;
+  accelerator?: 'auto' | 'vulkan' | 'opencl' | 'hexagon' | 'cpu';
+  mmprojPath?: string;
+  maxMemoryMode?: boolean;
+  parallelSlots?: number;
+  reasoningFormat?: string;
+  enableThinking?: boolean;
+  vulkanSafeMode?: boolean;
+  specNgramEnabled?: boolean;
+  draftModelPath?: string;
+  extraArgs?: string;
+}
+
+export interface StartLlamaResult {
+  ok: boolean;
+  baseUrl: string;
+  modelName: string;
+  modelPath: string;
+  port: number;
+  localApiToken?: string;
+  backend?: string;
+  backendKind?: string;
+  fallbackReason?: string;
+  mmprojPath?: string;
+  hasVision?: boolean;
+  memoryRescueMode?: boolean;
+  contextSize?: number;
+  requestedContextSize?: number;
+  threads?: number;
+  threadsBatch?: number;
+  batchSize?: number;
+  ubatchSize?: number;
+  draftModelPath?: string;
+  specNgramActive?: boolean;
+  specNgramType?: string;
+  specNgramSupported?: boolean;
+  extraArgsFallback?: boolean;
+  draftFallback?: boolean;
+}
+
+export interface NativeDownloadStatus {
+  active: boolean;
+  downloadId: string;
+  fileName: string;
+  targetPath: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBytesPerSec?: number;
+  httpStatus?: number;
+  metaJson?: string;
+  percent: number;
+  status: 'idle' | 'downloading' | 'completed' | 'error' | 'cancelled';
+  error?: string;
+}
+
+export interface LoadLiteRtParams {
+  modelPath: string;
+  backend?: 'npu' | 'gpu' | 'cpu';
+  maxTokens?: number;
+  threads?: number;
+  enableVision?: boolean;
+  enableSpeculative?: boolean;
+}
+
+export interface LoadLiteRtResult {
+  ok: boolean;
+  modelName: string;
+  modelPath: string;
+  backend: string;
+  baseUrl?: string;
+  maxTokens?: number;
+  requestedMaxTokens?: number;
+  contextFallbackApplied?: boolean;
+  contextFallbackReason?: string;
+  hasVision?: boolean;
+  speculativeDecoding?: boolean;
+  httpBridgeActive?: boolean;
+  httpBridgeError?: string;
+  fallbackNote?: string;
+  localApiToken?: string;
+}
+
+export interface ChatLiteRtParams {
+  systemInstruction?: string;
+  messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string; images?: string[] }>;
+  temperature?: number;
+  topP?: number;
+  topK?: number;
+  seed?: number;
+  repeatPenalty?: number;
+  repeatPenaltyRange?: number;
+  presencePenalty?: number;
+  frequencyPenalty?: number;
+  requestId?: string;
+}
+
+export interface ChatLiteRtResult {
+  ok: boolean;
+  text: string;
+  model: string;
+  backend: string;
+}
+
+export type AiCoreAvailabilityStatus =
+  | 'available'
+  | 'downloadable'
+  | 'downloading'
+  | 'unavailable';
+
+export interface AiCoreStatusResult {
+  ok: boolean;
+  status: AiCoreAvailabilityStatus;
+  reason?: string;
+  errorCode?: string;
+  modelName?: string;
+  baseModelName?: string | null;
+  tokenLimit?: number | null;
+  supportsSystemPrompt?: boolean;
+  loaded?: boolean;
+}
+
+export interface AiCoreDownloadEvent {
+  status: 'downloading' | 'available' | 'error';
+  downloadedBytes?: number;
+  totalBytes?: number;
+  percent?: number;
+  errorCode?: string;
+  message?: string;
+}
+
+export interface AiCoreChunkEvent {
+  requestId?: string;
+  delta?: string;
+  thought?: string;
+}
+
+export interface GenerateAiCoreParams {
+  systemInstruction?: string;
+  messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string; images?: string[] }>;
+  temperature?: number;
+  topP?: number;
+  topK?: number;
+  seed?: number;
+  maxOutputTokens?: number;
+  requestId?: string;
+  sessionId?: string;
+  enableSessionCacheWrite?: boolean;
+  jsonMode?: boolean;
+  responseJsonSchema?: string;
+}
+
+export interface GenerateAiCoreResult {
+  ok: boolean;
+  text: string;
+  thinking?: string;
+  model: string;
+}
+
+export interface MlKitFeatureCapabilityInfo {
+  id: MlKitGenAiFeatureId;
+  group: 'generation' | 'audio' | 'vision_text';
+  label: string;
+  status: MlKitFeatureAvailabilityStatus;
+  reason: string;
+  errorCode: string;
+  loaded: boolean;
+  engineMode?: 'native' | 'device_ondevice' | 'hybrid' | string;
+}
+
+export interface MlKitCapabilitiesResult {
+  ok: boolean;
+  baseModelName?: string | null;
+  modelName: string;
+  tokenLimit?: number | null;
+  supportsSystemPrompt: boolean;
+  supportsStructuredOutput: boolean;
+  supportsFunctionCalling: boolean;
+  features: MlKitFeatureCapabilityInfo[];
+}
+
+export interface MlKitDownloadEvent {
+  feature: MlKitGenAiFeatureId;
+  status: 'downloading' | 'available' | 'error';
+  downloadedBytes?: number;
+  totalBytes?: number;
+  percent?: number;
+  errorCode?: string;
+  message?: string;
+}
+
+export interface MlKitSpeechEvent {
+  requestId?: string;
+  type: 'partial' | 'final' | 'audio_level' | 'completed' | 'error';
+  text?: string;
+  level?: number;
+  errorCode?: string;
+  message?: string;
+}
+
+export interface MlKitSpeechTranslationEvent {
+  requestId?: string;
+  type: 'text' | 'audio' | 'completed' | 'error';
+  text?: string;
+  locale?: string;
+  audioBase64?: string;
+  errorCode?: string;
+  message?: string;
+}
+
+export interface MlKitTtsVoiceInfo {
+  voiceId: string;
+  displayName: string;
+  locale: string;
+  gender: 'female' | 'male' | 'unknown' | string;
+  quality: string;
+  status: string;
+}
+
+export interface MlKitTtsEvent {
+  requestId?: string;
+  type: 'status' | 'range' | 'error';
+  status?: 'start' | 'stop' | 'done' | string;
+  start?: number;
+  end?: number;
+  frame?: number;
+  errorCode?: string;
+  message?: string;
+}
+
+export interface MlKitAgentEvent {
+  requestId?: string;
+  type: 'delta' | 'tool_call' | 'tool_response';
+  delta?: string;
+  name?: string;
+  argsJson?: string;
+  responseJson?: string;
+}
+
+export interface MlKitAgentToolDefinition {
+  name: string;
+  description: string;
+  parameters?: Record<string, unknown>;
+}
+
+export interface MlKitAgentTurnResult {
+  ok: boolean;
+  text: string;
+  toolCalls: Array<{ id?: string; name: string; args: Record<string, unknown> }>;
+  usedNativeTools: boolean;
+  sessionId: string;
+}
+
+
+export interface StartSdServerParams {
+  port?: number;
+  modelName?: string;
+  checkpointPath?: string;
+  diffusionModelPath?: string;
+  highNoiseDiffusionModelPath?: string;
+  uncondDiffusionModelPath?: string;
+  vaePath?: string;
+  taePath?: string;
+  clipLPath?: string;
+  clipGPath?: string;
+  t5xxlPath?: string;
+  llmPath?: string;
+  llmVisionPath?: string;
+  clipVisionPath?: string;
+  tokenizerPath?: string;
+  controlNetPath?: string;
+  weightType?: string;
+  prediction?: string;
+  vaeFormat?: string;
+  rngType?: string;
+  tensorTypeRules?: string;
+  loraApplyMode?: string;
+  backend?: string;
+  hexagonDevices?: string;
+  vramBudgetMb?: number;
+  autoFit?: string;
+  modelDir?: string;
+  loraModelDir?: string;
+  extraArgs?: string;
+  loraPaths?: string[];
+  cpuThreads?: number;
+  flashAttn?: string;
+  mmap?: string;
+  offloadParamsToCpu?: string;
+  keepClipOnCpu?: string;
+  keepControlNetOnCpu?: string;
+  keepVaeOnCpu?: string;
+  diffusionFlashAttn?: string;
+  vaeTiling?: string;
+  forceVaeOnCpu?: boolean;
+  vulkanSafeMode?: boolean;
+  vulkanCompatLevel?: 0 | 1 | 2;
+}
+
+export interface StartSdServerResult {
+  ok: boolean;
+  reused?: boolean;
+  baseUrl: string;
+  port: number;
+  localApiToken?: string;
+  backend?: string;
+  fallbackReason?: string;
+  diagSummary?: string;
+  availRamMb?: number;
+  totalRamMb?: number;
+  modelName?: string;
+  loraModelDir?: string;
+  convertedModelPath?: string;
+  convertedModelField?: 'ditModelPath' | 'checkpointPath' | '';
+  modelConverted?: boolean;
+  sourceDeleted?: boolean;
+  freedSourceBytes?: number;
+}
+
+export interface SdServerRuntimeStatus {
+  running: boolean;
+  exitCode: number;
+  crashReason: string;
+  port: number;
+  baseUrl: string;
+  backend: string;
+  fallbackReason?: string;
+  diagSummary?: string;
+  modelName: string;
+  loadedComponents: string;
+  stage: string;
+  timingSummary?: string;
+  stageTeMs?: number;
+  stageDitMs?: number;
+  stageDitSteps?: number;
+  stageVaeMs?: number;
+  timingCycleDone?: boolean;
+  timingCycleId?: number;
+  availRamMb?: number;
+  totalRamMb?: number;
+  lastLog: string;
+  recentLogs?: string;
+  logTail: string;
+  hasHexagon?: boolean;
+  detectedHtpDevices?: string[];
+  hexagonArch?: number;
+  physicalCdspCount?: number;
+  liveStep?: number;
+  liveTotalSteps?: number;
+  alive?: boolean;
+  backendKind?: string;
+  cliArgsSummary?: string;
+  stageStartedAtMs?: number;
+  stageElapsedMs?: number;
+  teStartedAtMs?: number;
+  ditStartedAtMs?: number;
+  vaeStartedAtMs?: number;
+  lastLogAtMs?: number;
+  lastLogAgeMs?: number;
+  lastPollHttpStatus?: number;
+  lastPollError?: string;
+  fullLogs?: string;
+  logFilePath?: string;
+}
+
+export interface PollSdJobResult {
+  httpStatus?: number;
+  nativeDiag?: Partial<SdServerRuntimeStatus>;
+  status?: string;
+  savedToDisk?: boolean;
+  filePath?: string;
+  mimeType?: string;
+  width?: number;
+  height?: number;
+  fileSize?: number;
+  thumbnailDataUrl?: string;
+  generationInfo?: string;
+  progress?: {
+    stage?: string;
+    detail?: string;
+    unit?: string | null;
+    completed?: number | null;
+    total?: number | null;
+    stage_elapsed_ms?: number;
+    elapsed_ms?: number;
+  };
+  preview?: {
+    pass?: number;
+    step?: number;
+    total_steps?: number;
+    b64_json?: string;
+    unchanged?: boolean;
+  } | null;
+  result?: {
+    output_format?: string;
+    images?: Array<{
+      index?: number;
+      b64_json?: string;
+      generation_info?: string;
+    }>;
+  } | null;
+  error?: {
+    code?: string;
+    message?: string;
+  } | null;
+}
+
+export interface ConvertSdModelParams {
+  modelPath: string;
+  weightType?: string;
+  outputPath?: string;
+  tensorTypeRules?: string;
+  cpuThreads?: number;
+  overwrite?: boolean;
+}
+
+export interface ConvertSdModelResult {
+  ok: boolean;
+  converted: boolean;
+  skipped: boolean;
+  inputPath: string;
+  outputPath: string;
+  weightType: string;
+  sizeBytes?: number;
+  sourceDeleted?: boolean;
+  freedSourceBytes?: number;
+  logTail?: string;
+}
+
+export interface RisuOtaStatus {
+  hasOtaOverride: boolean;
+  sha: string;
+  shortSha: string;
+  commitDate: string;
+  commitMessage: string;
+  builtAt: string;
+}
+
+export interface RisuOtaUpdateResult {
+  ok: boolean;
+  updated: boolean;
+  upToDate?: boolean;
+  sha: string;
+  shortSha: string;
+  commitDate: string;
+  commitMessage: string;
+  builtAt: string;
+  message?: string;
+}
+
+export interface InstalledAppVersionInfo {
+  versionName: string;
+  versionCode: number;
+  hasWebOtaOverride: boolean;
+  webOtaSha: string;
+  webOtaShortSha: string;
+  webOtaBuiltAt: string;
+  hasRisuOtaOverride: boolean;
+  risuOtaSha: string;
+  risuOtaShortSha: string;
+}
+
+export interface ComponentUpdateProgress {
+  active: boolean;
+  stage: string;
+  component: string;
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  message: string;
+}
+
+export interface WebOtaUpdateResult {
+  ok: boolean;
+  updated: boolean;
+  upToDate?: boolean;
+  sha: string;
+  shortSha: string;
+  builtAt: string;
+  message?: string;
+}
+
+export interface PcRuntimeStatus {
+  installed: boolean;
+  packageName: string;
+  versionName: string;
+  displayName: string;
+  directLaunchSupported: boolean;
+  downloadUrl: string;
+  releasesUrl?: string;
+  recommendedVersion: string;
+  approxSizeMb: number;
+  imeOverlayGranted?: boolean;
+  pcGamesRootPath?: string;
+  imeBridgeDirPath?: string;
+}
+
+export interface RpgMakerNativeGame {
+  id: string;
+  title: string;
+  engine:
+    | 'MV'
+    | 'MZ'
+    | 'TYRANO'
+    | 'UNITY'
+    | 'GODOT'
+    | 'RENPY'
+    | 'TWINE'
+    | 'CONSTRUCT'
+    | 'GAMEMAKER'
+    | 'HTML5'
+    | 'WIN_UNITY'
+    | 'WIN_UNREAL'
+    | 'WIN_RGSS'
+    | 'WIN_KIRIKIRI'
+    | 'WIN_WOLF'
+    | 'WIN_RENPY'
+    | 'WIN_EXE';
+  locale?: string;
+  rootPath: string;
+  managedCopy: boolean;
+  managedDirPath?: string;
+  coverDataUrl?: string;
+  launchUrl: string;
+  addedAt: number;
+  exists?: boolean;
+  exePath?: string;
+  pcExeCandidates?: string[];
+  pcContainerId?: number;
+  pcScreenSize?: string;
+  pcOverrideContainerConfig?: boolean;
+  pcExecArgs?: string;
+  pcLaunchMode?: 'wrapper' | 'direct_exe';
+}
+
+export interface KoraOnDevicePlugin {
+  getEngineStatus(options?: { light?: boolean }): Promise<OnDeviceEngineStatus>;
+  getHardwareMetrics(): Promise<DeviceHardwareMetrics>;
+  cleanupDeviceMemory(): Promise<CleanupMemoryResult>;
+  openSystemMemoryCleaner(): Promise<{ ok: boolean; target?: string }>;
+  requestStoragePermission(): Promise<{ granted: boolean; openedSettings?: boolean }>;
+  scanLocalModels(): Promise<{
+    files: ScannedLocalFile[];
+    scannedRoots: string[];
+    hasAllFilesAccess: boolean;
+  }>;
+  pickModelFile(options?: { strictModelExt?: boolean; ggufOnly?: boolean }): Promise<PickedLocalFile>;
+  pickSdModelFile(options?: {
+    category?: SdVaultCategory;
+    multiple?: boolean;
+  }): Promise<PickedSdVaultFile & { files?: PickedSdVaultFile[] }>;
+  deleteSdVaultFile(options: { filePath: string }): Promise<{
+    ok: boolean;
+    deleted: boolean;
+    deletedBytes: number;
+  }>;
+  listSdVaultFiles(): Promise<{ files: SdVaultFileEntry[] }>;
+  importFileToVault(options: {
+    sourcePath: string;
+    targetVault: 'llm_vault' | 'sd_vault';
+    sdCategory?: SdVaultCategory;
+  }): Promise<{
+    ok: boolean;
+    path: string;
+    name: string;
+    sizeBytes: number;
+    copied: boolean;
+    inVault: boolean;
+  }>;
+  inspectVaultStorage(options?: {
+    referencedPaths?: string[];
+  }): Promise<VaultStorageInspectionResult>;
+  cleanupVaultJunk(options: {
+    paths: string[];
+  }): Promise<{
+    ok: boolean;
+    deletedCount: number;
+    freedBytes: number;
+    freedMB: number;
+  }>;
+  deleteLocalModelFile(options: {
+    filePath?: string;
+    fileName?: string;
+  }): Promise<{
+    ok: boolean;
+    deleted: boolean;
+    deletedBytes: number;
+    freedMB: number;
+    path?: string;
+  }>;
+  startLlamaServer(options: StartLlamaParams): Promise<StartLlamaResult>;
+  stopLlamaServer(): Promise<{ ok: boolean }>;
+  startSdServer(options: StartSdServerParams): Promise<StartSdServerResult>;
+  stopSdServer(): Promise<{ ok: boolean }>;
+  getSdServerStatus(options?: {
+    includeLogs?: boolean;
+    maxLogLines?: number;
+    light?: boolean;
+  }): Promise<SdServerRuntimeStatus>;
+  readLastSdRunLog(): Promise<{
+    ok: boolean;
+    exists: boolean;
+    path: string;
+    sizeBytes?: number;
+    updatedAtMs?: number;
+    content: string;
+  }>;
+  pollSdJob(options: {
+    url: string;
+    token?: string;
+    timeoutMs?: number;
+    saveCompletedToDisk?: boolean;
+    lastPreviewKey?: string;
+    includeLogs?: boolean;
+  }): Promise<PollSdJobResult>;
+  convertSdModel(options: ConvertSdModelParams): Promise<ConvertSdModelResult>;
+  unloadAllLocalEngines(options?: {
+    excludeAiCore?: boolean;
+    excludeSd?: boolean;
+    forceMemoryReclaim?: boolean;
+  }): Promise<
+    DeviceHardwareMetrics & {
+      ok: boolean;
+      unloadedEngines: string[];
+      llamaRunning?: boolean;
+      liteRtLoaded?: boolean;
+      aiCoreLoaded?: boolean;
+    }
+  >;
+  downloadModelFile(options: {
+    url: string;
+    fileName: string;
+    subdir?: string;
+    authToken?: string;
+    authProvider?: 'huggingface' | 'civitai' | '';
+    targetVault?: 'sd_vault' | 'llm_vault' | 'kora_models' | '';
+    sdCategory?: SdVaultCategory;
+    metaJson?: string;
+  }): Promise<{ ok: boolean; downloadId: string; targetPath: string }>;
+  getDownloadStatus(): Promise<NativeDownloadStatus>;
+  cancelDownload(): Promise<{ ok: boolean }>;
+  loadLiteRtModel(options: LoadLiteRtParams): Promise<LoadLiteRtResult>;
+  unloadLiteRtModel(): Promise<{ ok: boolean }>;
+  chatLiteRt(options: ChatLiteRtParams): Promise<ChatLiteRtResult>;
+  cancelLiteRtChat(): Promise<{ ok: boolean }>;
+  checkAiCoreStatus(): Promise<AiCoreStatusResult>;
+  downloadAiCoreModel(): Promise<{
+    ok: boolean;
+    status: AiCoreAvailabilityStatus;
+    modelName?: string;
+    baseModelName?: string | null;
+    tokenLimit?: number | null;
+  }>;
+  unloadAiCoreModel(): Promise<{ ok: boolean; unloaded: boolean }>;
+  generateAiCoreStream(options: GenerateAiCoreParams): Promise<GenerateAiCoreResult>;
+  cancelAiCoreGeneration(): Promise<{ ok: boolean }>;
+  checkMlKitGenAiCapabilities(): Promise<MlKitCapabilitiesResult>;
+  downloadMlKitGenAiFeature(options: {
+    feature: MlKitGenAiFeatureId;
+  }): Promise<{ ok: boolean; feature: MlKitGenAiFeatureId; status: MlKitFeatureAvailabilityStatus }>;
+  cancelMlKitGenAiDownload?(options: {
+    feature: MlKitGenAiFeatureId;
+  }): Promise<{ ok: boolean; cancelled?: boolean }>;
+  releaseMlKitGenAiFeature(options?: {
+    feature?: MlKitGenAiFeatureId | 'all';
+  }): Promise<{ ok: boolean; released: string[] }>;
+  setMlKitFeatureModelSlot?(options: {
+    feature: MlKitGenAiFeatureId;
+    path?: string;
+    name?: string;
+    sizeBytes?: number;
+  }): Promise<{ ok: boolean }>;
+  getMlKitFeatureModelSlots?(): Promise<{
+    ok: boolean;
+    slots: Record<string, { name: string; path: string; sizeBytes?: number; registeredAt?: number }>;
+  }>;
+  runMlKitAgentTurn(options: {
+    sessionId?: string;
+    systemInstruction?: string;
+    userMessage: string;
+    tools?: MlKitAgentToolDefinition[];
+    toolResults?: Array<{ id?: string; name: string; response?: Record<string, unknown>; result?: string }>;
+    temperature?: number;
+    topK?: number;
+    maxOutputTokens?: number;
+    requestId?: string;
+  }): Promise<MlKitAgentTurnResult>;
+  resetMlKitAgentSession(options: { sessionId: string }): Promise<{ ok: boolean }>;
+  startMlKitSpeechRecognition(options?: {
+    locale?: string;
+    preferAdvanced?: boolean;
+    requestId?: string;
+  }): Promise<{ ok: boolean }>;
+  stopMlKitSpeechRecognition(): Promise<{ ok: boolean }>;
+  startMlKitSpeechTranslation(options?: {
+    sourceLocale?: string;
+    targetLocale?: string;
+    requestId?: string;
+  }): Promise<{ ok: boolean }>;
+  stopMlKitSpeechTranslation(): Promise<{ ok: boolean }>;
+  listMlKitTtsVoices(options?: {
+    locale?: string;
+  }): Promise<{ ok: boolean; locale?: string; voices: MlKitTtsVoiceInfo[] }>;
+  synthesizeMlKitTts(options: {
+    text: string;
+    locale?: string;
+    voiceName?: string;
+    speechRate?: number;
+    pitch?: number;
+    requestId?: string;
+  }): Promise<{ ok: boolean; voiceName?: string }>;
+  stopMlKitTts(): Promise<{ ok: boolean }>;
+  describeImageWithMlKit(options: {
+    image?: string;
+    imageUri?: string;
+    imageDataUrl?: string;
+  }): Promise<{ ok: boolean; description: string }>;
+  summarizeWithMlKit(options: {
+    text: string;
+    inputType?: 'conversation' | 'article';
+    outputType?: 'one_bullet' | 'two_bullets' | 'three_bullets';
+    language?: 'ko' | 'en' | 'ja';
+  }): Promise<{ ok: boolean; summary: string }>;
+  proofreadWithMlKit(options: {
+    text: string;
+    inputType?: 'keyboard' | 'voice';
+    language?: string;
+  }): Promise<{ ok: boolean; text: string; suggestions: string[] }>;
+  rewriteWithMlKit(options: {
+    text: string;
+    tone?: MlKitRewriteTone;
+    language?: string;
+  }): Promise<{ ok: boolean; text: string; suggestions: string[] }>;
+  embedWithMlKit(options: {
+    text?: string;
+    image?: string;
+    taskType?:
+      | 'retrieval_query'
+      | 'retrieval_document'
+      | 'semantic_similarity'
+      | 'classification'
+      | 'clustering';
+    documentTitle?: string;
+  }): Promise<{ ok: boolean; vector: number[]; dimension: number; modelSignature: string }>;
+  clearAppCache(): Promise<{ ok: boolean; freedBytes: number; freedMB: number }>;
+  getInstalledAppVersion(): Promise<InstalledAppVersionInfo>;
+  getComponentUpdateProgress(): Promise<ComponentUpdateProgress>;
+  installWebOtaFromUrl(options: {
+    manifestUrl: string;
+    currentSha?: string;
+    force?: boolean;
+  }): Promise<WebOtaUpdateResult>;
+  resetWebOta(): Promise<{ ok: boolean }>;
+  downloadAndInstallApkUpdate(options: {
+    apkUrl: string;
+    fileName?: string;
+    componentName?: string;
+    sha256?: string;
+  }): Promise<{ ok: boolean; needsInstallPermission?: boolean; apkPath?: string }>;
+  getRisuOtaStatus(): Promise<RisuOtaStatus>;
+  installRisuOtaFromUrl(options: {
+    manifestUrl: string;
+    currentSha?: string;
+    currentBuiltAt?: string;
+    force?: boolean;
+  }): Promise<RisuOtaUpdateResult>;
+  resetRisuOta(): Promise<{ ok: boolean }>;
+  installRonaModuleZip(options: {
+    zipUrl?: string;
+    zipBase64?: string;
+    moduleId?: string;
+    expectedVersion?: string;
+    keepVersions?: number;
+  }): Promise<{
+    ok: boolean;
+    moduleId: string;
+    version: string;
+    vaultPath: string;
+    manifestJson: string;
+    entryPath: string;
+    entryHtml: string;
+    files: Record<string, { path: string; mime: string; content: string }>;
+    bundledPaths: string[];
+    iconDataUrl?: string;
+    installedVersions: string[];
+  }>;
+  listRonaVaultModules(): Promise<{
+    ok: boolean;
+    modules: Array<{
+      moduleId: string;
+      versions: Array<{
+        version: string;
+        vaultPath: string;
+        installedAtMs: number;
+        manifestJson: string;
+      }>;
+    }>;
+  }>;
+  readRonaVaultModuleBundle(options: {
+    moduleId: string;
+    version: string;
+  }): Promise<{
+    ok: boolean;
+    moduleId: string;
+    version: string;
+    vaultPath: string;
+    manifestJson: string;
+    entryPath: string;
+    entryHtml: string;
+    files: Record<string, { path: string; mime: string; content: string }>;
+    bundledPaths: string[];
+    iconDataUrl?: string;
+  }>;
+  deleteRonaVaultModule(options: {
+    moduleId: string;
+    version?: string;
+  }): Promise<{ ok: boolean; deleted: boolean }>;
+  openWebUiBrowser(options: {
+    url: string;
+    title?: string;
+    desktopMode?: boolean;
+    autoCapture?: boolean;
+    comfyUrl?: string;
+    forgeUrl?: string;
+    customUrl?: string;
+    koreanCsv?: string;
+  }): Promise<{ ok: boolean }>;
+  drainCapturedWebUiImages(options?: { deferDelete?: boolean }): Promise<{
+    images: Array<{
+      id: string;
+      queueKey?: string;
+      dataUrl: string;
+      mediaType?: 'image' | 'video';
+      mimeType?: string;
+      thumbnailDataUrl?: string;
+      durationSec?: number;
+      prompt: string;
+      width: number;
+      height: number;
+      model: string;
+      fileName?: string;
+      nativePath?: string;
+      sourceUrl?: string;
+      contentHash?: string;
+      fileSize?: number;
+      createdAt?: string;
+    }>;
+  }>;
+  ackCapturedWebUiImages(options: { keys: string[] }): Promise<{
+    ok: boolean;
+    deletedCount: number;
+  }>;
+  scanExternalGalleryImages(options?: {
+    existingIds?: string[];
+    existingHashes?: string[];
+    existingFileKeys?: string[];
+    existingItems?: Array<{
+      id: string;
+      source?: string;
+      fileName?: string;
+      nativePath?: string;
+      mediaUri?: string;
+      contentHash?: string;
+      fileSize?: number;
+    }>;
+    limit?: number;
+  }): Promise<{
+    images: Array<{
+      id: string;
+      dataUrl: string;
+      mediaType?: 'image' | 'video';
+      mimeType?: string;
+      thumbnailDataUrl?: string;
+      durationSec?: number;
+      prompt: string;
+      width: number;
+      height: number;
+      model: string;
+      source: 'webui';
+      fileName?: string;
+      nativePath?: string;
+      mediaUri?: string;
+      contentHash?: string;
+      fileSize?: number;
+      createdAt?: string;
+    }>;
+    pruneIds?: string[];
+    scannedCount: number;
+    hasMore: boolean;
+  }>;
+  openExternalUrl?(options: { url: string }): Promise<{ ok: boolean }>;
+  beginNativeFileSave(options: {
+    fileName: string;
+    mimeType?: string;
+    subDir?: string;
+  }): Promise<{ ok: boolean; sessionId: string; displayPath: string }>;
+  appendNativeFileChunk(options: {
+    sessionId: string;
+    base64: string;
+  }): Promise<{ ok: boolean; bytesWritten: number }>;
+  finishNativeFileSave(options: {
+    sessionId: string;
+    abort?: boolean;
+  }): Promise<{ ok: boolean; fileName?: string; displayPath?: string; bytesWritten?: number; aborted?: boolean }>;
+  deleteExternalGalleryImages(options: {
+    items: Array<{
+      id: string;
+      source?: string;
+      fileName?: string;
+      nativePath?: string;
+      mediaUri?: string;
+      contentHash?: string;
+      fileSize?: number;
+    }>;
+  }): Promise<{
+    ok: boolean;
+    deletedFiles: number;
+    deletedMediaRows: number;
+  }>;
+  saveGalleryImagesToDevice(options: {
+    items: Array<{
+      dataUrl: string;
+      fileName: string;
+      nativePath?: string;
+      mediaUri?: string;
+      mimeType?: string;
+    }>;
+  }): Promise<{
+    ok: boolean;
+    savedCount: number;
+  }>;
+  pickRpgMakerFolder(): Promise<RpgMakerNativeGame>;
+  importRpgMakerZip(options?: { charset?: string }): Promise<RpgMakerNativeGame>;
+  registerRpgMakerGamePath(options: { path: string }): Promise<RpgMakerNativeGame>;
+  scanRpgMakerGames(): Promise<{
+    games: RpgMakerNativeGame[];
+    scannedRoots: string[];
+    hasAllFilesAccess: boolean;
+    addedCount: number;
+  }>;
+  listRpgMakerGames(): Promise<{ games: RpgMakerNativeGame[] }>;
+  deleteRpgMakerGame(options: { id: string }): Promise<{ ok: boolean; removed: boolean }>;
+  getPcRuntimeStatus(): Promise<PcRuntimeStatus>;
+  requestPcImeOverlayPermission(): Promise<{ granted: boolean; openedSettings?: boolean }>;
+  startPcImeOverlay(options?: { stop?: boolean }): Promise<{
+    ok: boolean;
+    active: boolean;
+    permissionNeeded?: boolean;
+    imeBridgeDirPath?: string;
+  }>;
+  openPcRuntimeApp(options?: { packageName?: string; startOverlay?: boolean }): Promise<{ ok: boolean }>;
+  uninstallPcRuntime(options: { packageName: string }): Promise<{ ok: boolean }>;
+  launchPcGame(options: {
+    gameId: string;
+    title: string;
+    exePath: string;
+    rootPath?: string;
+    packageName?: string;
+    containerId?: number;
+    screenSize?: string;
+    overrideContainerConfig?: boolean;
+    locale?: string;
+    execArgs?: string;
+    launchMode?: 'wrapper' | 'direct_exe';
+  }): Promise<{
+    ok: boolean;
+    title?: string;
+    shortcutPath: string;
+    packageName: string;
+    launchMode?: 'direct' | 'app_open';
+    pcLaunchMode?: 'wrapper' | 'direct_exe';
+    launchTarget?: string;
+    gameFolderPath?: string;
+    imeBridgeDirPath?: string;
+    needsFolderImportHint?: boolean;
+    imeOverlayActive?: boolean;
+    imeOverlayPermissionNeeded?: boolean;
+  }>;
+  readPcGameLaunchLog(options: {
+    exePath?: string;
+    rootPath?: string;
+  }): Promise<{
+    ok: boolean;
+    exists: boolean;
+    path: string;
+    sizeBytes?: number;
+    content: string;
+  }>;
+  updatePcGameConfig(options: {
+    gameId: string;
+    exePath?: string;
+    containerId?: number;
+    screenSize?: string;
+    overrideContainerConfig?: boolean;
+    execArgs?: string;
+    launchMode?: 'wrapper' | 'direct_exe';
+  }): Promise<RpgMakerNativeGame>;
+  saveLocaleConfig(options: { configJson: string }): Promise<{ ok: boolean }>;
+  pickAndRepairMojibakeFolder(options: {
+    sourceCharset: string;
+    dryRun?: boolean;
+  }): Promise<{
+    ok: boolean;
+    folderPath: string;
+    scannedCount: number;
+    repairedCount: number;
+    samples: Array<{ before: string; after: string }>;
+  }>;
+  repairMojibakeFolder(options: {
+    path: string;
+    sourceCharset: string;
+    dryRun?: boolean;
+  }): Promise<{
+    ok: boolean;
+    folderPath: string;
+    scannedCount: number;
+    repairedCount: number;
+    samples: Array<{ before: string; after: string }>;
+  }>;
+  setScreenOrientation(options: {
+    orientation: 'landscape' | 'portrait' | 'auto';
+  }): Promise<{ ok: boolean; orientation: string }>;
+  setImmersiveMode(options: {
+    enabled: boolean;
+  }): Promise<{ ok: boolean; enabled: boolean }>;
+  setAppLocale(options: {
+    language: string;
+  }): Promise<{ ok: boolean; language: string }>;
+  listMediaVault(): Promise<{
+    items: Array<Record<string, unknown>>;
+    vaultPath: string;
+    legacyVaultPath?: string;
+  }>;
+  importMediaVaultZip(options?: {
+    charset?: string;
+  }): Promise<Record<string, unknown>>;
+  pickMediaVaultFiles(options?: {
+    multiple?: boolean;
+    title?: string;
+  }): Promise<Record<string, unknown>>;
+  deleteMediaVaultItem(options: { id: string }): Promise<{ ok: boolean }>;
+  deleteMediaSourceZip(options: {
+    sourceZipToken?: string;
+    sourceZipPath?: string;
+  }): Promise<{ ok: boolean; deleted: boolean; message: string }>;
+  getMediaStreamUrl(options: {
+    itemId: string;
+    trackIndex?: number;
+    relPath?: string;
+  }): Promise<{
+    url: string;
+    webViewUrl: string;
+    mimeType: string;
+    sizeBytes: number;
+    rangeSupported: boolean;
+  }>;
+  openMediaPlayer(options: {
+    itemId?: string;
+    trackIndex?: number;
+    playlistId?: string;
+    startPositionMs?: number;
+    backgroundPlay?: boolean;
+    koSubtitle?: boolean;
+  }): Promise<{ ok: boolean }>;
+  openExternalMediaPlayer(options: {
+    itemId: string;
+    trackIndex?: number;
+    relPath?: string;
+  }): Promise<{ ok: boolean; uri?: string }>;
+  getMediaPlaybackState(): Promise<Record<string, unknown>>;
+  controlMediaPlayback(options: {
+    action: 'play' | 'pause' | 'toggle' | 'seek_delta' | 'next' | 'prev' | 'stop';
+    deltaMs?: number;
+  }): Promise<Record<string, unknown>>;
+  getMediaPlaylists(): Promise<{ playlists: Array<Record<string, unknown>> }>;
+  saveMediaPlaylists(options: {
+    playlists: Array<Record<string, unknown>>;
+  }): Promise<{ playlists: Array<Record<string, unknown>> }>;
+  getMediaSettings(): Promise<Record<string, unknown>>;
+  saveMediaSettings(options: {
+    patch: Record<string, unknown>;
+  }): Promise<Record<string, unknown>>;
+  getMediaSubtitleStatus(): Promise<Record<string, unknown>>;
+  downloadMediaAsrModel(): Promise<Record<string, unknown>>;
+  cancelMediaAsrModelDownload(): Promise<{ ok: boolean }>;
+  clearMediaSubtitleCache(options: {
+    itemId: string;
+    trackIndex?: number;
+  }): Promise<{ ok: boolean; deletedCount: number }>;
+  addListener?(
+    eventName: 'mediaAsrDownloadProgress',
+    listenerFunc: (event: {
+      phase: string;
+      percent: number;
+      downloadedMB?: number;
+      totalMB?: number;
+    }) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener?(
+    eventName: 'liteRtChunk',
+    listenerFunc: (event: { requestId?: string; delta?: string; replace?: boolean; text?: string }) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener?(
+    eventName: 'aiCoreChunk',
+    listenerFunc: (event: AiCoreChunkEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener?(
+    eventName: 'aiCoreDownload',
+    listenerFunc: (event: AiCoreDownloadEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener?(
+    eventName: 'mlKitDownload',
+    listenerFunc: (event: MlKitDownloadEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener?(
+    eventName: 'mlKitSpeechEvent',
+    listenerFunc: (event: MlKitSpeechEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener?(
+    eventName: 'mlKitSpeechTranslationEvent',
+    listenerFunc: (event: MlKitSpeechTranslationEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener?(
+    eventName: 'mlKitTtsEvent',
+    listenerFunc: (event: MlKitTtsEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+  addListener?(
+    eventName: 'mlKitAgentEvent',
+    listenerFunc: (event: MlKitAgentEvent) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+}
+
+
+import { getImageHubAdapters } from './adapters';
+
+export const KoraOnDevice: KoraOnDevicePlugin = new Proxy({} as KoraOnDevicePlugin, {
+  get(_t, prop) {
+    const impl = getImageHubAdapters().native.KoraOnDevice;
+    const val = impl ? impl[prop] : undefined;
+    return typeof val === 'function' ? val.bind(impl) : val;
+  },
+});
+
+export function isNativeAndroidApp(): boolean { return getImageHubAdapters().native.isNativeAndroidApp(); }
+export function getLocalSdAuthToken(): string { return getImageHubAdapters().native.getLocalSdAuthToken(); }
+export function setLocalSdAuthToken(token?: string, port?: number): void { getImageHubAdapters().native.setLocalSdAuthToken(token, port); }
