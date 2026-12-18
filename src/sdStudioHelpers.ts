@@ -407,8 +407,8 @@ export function applySdAspectRatioPreset(
   presetId: SdAspectRatioPresetId,
   curWidth: number,
   curHeight: number,
-  minDim = 512,
-  maxDim = 2048,
+  minDim = 64,
+  maxDim = 4096,
   step = SD_DIM_STEP
 ): { width: number; height: number } {
   const preset = SD_ASPECT_RATIO_PRESETS.find((p) => p.id === presetId);
@@ -442,8 +442,8 @@ export function computeLinkedSdDimensions(
   presetId: SdAspectRatioPresetId,
   curWidth: number,
   curHeight: number,
-  minDim = 512,
-  maxDim = 2048,
+  minDim = 64,
+  maxDim = 4096,
   step = SD_DIM_STEP
 ): { width: number; height: number } {
   const preset = SD_ASPECT_RATIO_PRESETS.find((p) => p.id === presetId);
