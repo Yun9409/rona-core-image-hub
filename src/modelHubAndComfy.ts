@@ -146,20 +146,20 @@ export const CIVITAI_SORT_OPTIONS: ReadonlyArray<{
   value: CivitaiSortOption;
   label: string;
 }> = [
-  { value: 'Most Downloaded', label: '다운로드순 (Most Downloaded)' },
-  { value: 'Newest', label: '최신순 (Newest)' },
-  { value: 'Highest Rated', label: '평점순 (Highest Rated)' },
+  { value: 'Most Downloaded', label: '다운로드순' },
+  { value: 'Newest', label: '최신순' },
+  { value: 'Highest Rated', label: '평점순' },
 ];
 
 export const CIVITAI_PERIOD_OPTIONS: ReadonlyArray<{
   value: CivitaiPeriodOption;
   label: string;
 }> = [
-  { value: 'AllTime', label: '전체 (AllTime)' },
-  { value: 'Day', label: '오늘 (Day)' },
-  { value: 'Week', label: '이번 주 (Week)' },
-  { value: 'Month', label: '이번 달 (Month)' },
-  { value: 'Year', label: '올해 (Year)' },
+  { value: 'AllTime', label: '전체' },
+  { value: 'Day', label: '오늘' },
+  { value: 'Week', label: '이번 주' },
+  { value: 'Month', label: '이번 달' },
+  { value: 'Year', label: '올해' },
 ];
 
 export interface ModelHubLaunchContext {
@@ -607,13 +607,40 @@ export function classifyHuggingFaceFile(
   };
 }
 
-export async function searchHuggingFaceModels(
-  query: string,
-  hfToken?: string,
-  limit = 20,
-  filter: HuggingFaceSearchFilter = 'all',
-  sort: HuggingFaceSortOption = 'downloads'
-): Promise<HuggingFaceRepoSearchItem[]> {
+export interface HuggingFaceSearchPageResult {
+  items: HuggingFaceRepoSearchItem[];
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
+function extractHuggingFaceNextCursor(linkHeader?: string): string | null {
+  if (!linkHeader) return null;
+  const match = linkHeader.match(/<([^>]+)>\s*;\s*rel=["']?next["']?/i);
+  if (!match?.[1]) return null;
+  try {
+    const parsed = new URL(match[1]);
+    return parsed.searchParams.get('cursor') || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function searchHuggingFaceModelsPage(options: {
+  query: string;
+  hfToken?: string;
+  limit?: number;
+  filter?: HuggingFaceSearchFilter;
+  sort?: HuggingFaceSortOption;
+  cursor?: string | null;
+}): Promise<HuggingFaceSearchPageResult> {
+  const {
+    query,
+    hfToken,
+    limit = 20,
+    filter = 'all',
+    sort = 'downloads',
+    cursor = null,
+  } = options;
   const rawQuery = query.trim();
   let effectiveQuery = rawQuery;
   if (filter === 'gguf') {
@@ -646,7 +673,7 @@ export async function searchHuggingFaceModels(
     effectiveQuery = 'gguf';
   }
 
-  const fetchLimit = Math.min(48, Math.max(limit * 2, 24));
+  const fetchLimit = Math.min(100, Math.max(limit * 2, 24));
   const params = new URLSearchParams({
     search: effectiveQuery,
     sort,
@@ -660,6 +687,9 @@ export async function searchHuggingFaceModels(
   } else if (filter === 'lora') {
     params.set('filter', 'lora');
   }
+  if (cursor && cursor.trim()) {
+    params.set('cursor', cursor.trim());
+  }
   const url = `https://huggingface.co/api/models?${params.toString()}`;
   const res = await resolveRemoteOrJsonCall({
     targetUrl: url,
@@ -668,7 +698,8 @@ export async function searchHuggingFaceModels(
     timeoutMs: 15000,
   });
   const list = Array.isArray(res.data) ? res.data : [];
-  return (
+  const nextCursor = extractHuggingFaceNextCursor(res.linkHeader);
+  const items = (
     list as Array<{
       id?: string;
       modelId?: string;
@@ -738,6 +769,29 @@ export async function searchHuggingFaceModels(
       lastModified: (item.lastModified || '').slice(0, 10),
     }))
     .slice(0, limit);
+
+  return {
+    items,
+    nextCursor,
+    hasMore: Boolean(nextCursor) || list.length >= fetchLimit,
+  };
+}
+
+export async function searchHuggingFaceModels(
+  query: string,
+  hfToken?: string,
+  limit = 20,
+  filter: HuggingFaceSearchFilter = 'all',
+  sort: HuggingFaceSortOption = 'downloads'
+): Promise<HuggingFaceRepoSearchItem[]> {
+  const page = await searchHuggingFaceModelsPage({
+    query,
+    hfToken,
+    limit,
+    filter,
+    sort,
+  });
+  return page.items;
 }
 
 export async function fetchHuggingFaceRepoFiles(
@@ -983,7 +1037,7 @@ export const CIVITAI_DEFAULT_BASE_MODEL_GROUPS: ReadonlyArray<CivitaiBaseModelGr
     ],
   },
   {
-    group: '기타 (Other)',
+    group: '기타',
     models: ['Upscaler', 'Other'],
   },
 ];
@@ -1027,7 +1081,7 @@ function classifyCivitaiBaseModelGroup(name: string): string {
   ) {
     return 'Qwen / 차세대 DiT';
   }
-  return '기타 (Other)';
+  return '기타';
 }
 
 function readCachedCivitaiBaseModels(): string[] {
@@ -1107,12 +1161,12 @@ export function groupCivitaiBaseModels(allModels: string[]): CivitaiBaseModelGro
     buckets.set(groupName, list);
   }
 
-  const otherList = buckets.get('기타 (Other)');
+  const otherList = buckets.get('기타');
   if (otherList && otherList.length > 1) {
     const withoutOther = otherList.filter((m) => m.toLowerCase() !== 'other');
     if (withoutOther.length !== otherList.length) {
       withoutOther.push('Other');
-      buckets.set('기타 (Other)', withoutOther);
+      buckets.set('기타', withoutOther);
     }
   }
 
@@ -1275,7 +1329,34 @@ function classifyCivitaiTarget(
   };
 }
 
-export async function searchCivitaiModels(options: {
+export interface CivitaiSearchPageResult {
+  items: CivitaiModelSearchItem[];
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
+function extractCivitaiNextCursor(metadata?: {
+  nextCursor?: string | number | null;
+  nextPage?: string | null;
+}): string | null {
+  if (!metadata) return null;
+  if (metadata.nextCursor !== undefined && metadata.nextCursor !== null) {
+    const raw = String(metadata.nextCursor).trim();
+    if (raw) return raw;
+  }
+  if (typeof metadata.nextPage === 'string' && metadata.nextPage.trim()) {
+    try {
+      const parsed = new URL(metadata.nextPage);
+      const c = parsed.searchParams.get('cursor');
+      if (c && c.trim()) return c.trim();
+    } catch {
+      // ignore malformed URL
+    }
+  }
+  return null;
+}
+
+export async function searchCivitaiModelsPage(options: {
   query?: string;
   type?: CivitaiModelTypeFilter;
   baseModel?: CivitaiBaseModelFilter;
@@ -1284,7 +1365,8 @@ export async function searchCivitaiModels(options: {
   nsfw?: boolean;
   civitaiToken?: string;
   limit?: number;
-}): Promise<CivitaiModelSearchItem[]> {
+  cursor?: string | null;
+}): Promise<CivitaiSearchPageResult> {
   const {
     query = '',
     type = 'Checkpoint',
@@ -1294,6 +1376,7 @@ export async function searchCivitaiModels(options: {
     nsfw = false,
     civitaiToken,
     limit = 20,
+    cursor = null,
   } = options;
 
   const params = new URLSearchParams();
@@ -1306,8 +1389,12 @@ export async function searchCivitaiModels(options: {
   }
   const cleanQuery = query.trim();
   if (cleanQuery) {
-    // Note: Civitai v1 forbids combining `query` with `page` (returns HTTP 400).
+    // Note: Civitai v1 forbids combining `query` with `page` (returns HTTP 400),
+    // while `cursor` pagination works cleanly for both query and browse requests.
     params.set('query', cleanQuery);
+  }
+  if (cursor && cursor.trim()) {
+    params.set('cursor', cursor.trim());
   }
   const cleanBase = (baseModel || '').trim();
   if (cleanBase && cleanBase !== 'all') {
@@ -1330,6 +1417,10 @@ export async function searchCivitaiModels(options: {
   });
 
   const payload = (res.data || {}) as {
+    metadata?: {
+      nextCursor?: string | number | null;
+      nextPage?: string | null;
+    };
     items?: Array<{
       id?: number;
       name?: string;
@@ -1378,7 +1469,7 @@ export async function searchCivitaiModels(options: {
     mergeAndCacheCivitaiBaseModels(discoveredBaseModels);
   }
 
-  return rawItems
+  const items = rawItems
     .filter((m) => Boolean(m?.id && m?.name) && (nsfw || !m.nsfw))
     .map((m) => {
       const modelId = m.id!;
@@ -1508,6 +1599,27 @@ export async function searchCivitaiModels(options: {
       };
     })
     .filter((m) => m.versions.length > 0);
+
+  const nextCursor = extractCivitaiNextCursor(payload.metadata);
+  return {
+    items,
+    nextCursor,
+    hasMore: Boolean(nextCursor),
+  };
+}
+
+export async function searchCivitaiModels(options: {
+  query?: string;
+  type?: CivitaiModelTypeFilter;
+  baseModel?: CivitaiBaseModelFilter;
+  sort?: CivitaiSortOption;
+  period?: CivitaiPeriodOption;
+  nsfw?: boolean;
+  civitaiToken?: string;
+  limit?: number;
+}): Promise<CivitaiModelSearchItem[]> {
+  const page = await searchCivitaiModelsPage(options);
+  return page.items;
 }
 
 // ============================================================================

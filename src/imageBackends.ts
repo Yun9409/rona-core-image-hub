@@ -683,7 +683,13 @@ export async function resolveRemoteOrJsonCall(options: {
   noCache?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
-}): Promise<{ isBinary: boolean; contentType: string; data?: unknown; bytes?: Uint8Array }> {
+}): Promise<{
+  isBinary: boolean;
+  contentType: string;
+  data?: unknown;
+  bytes?: Uint8Array;
+  linkHeader?: string;
+}> {
   const {
     targetUrl,
     method = 'POST',
@@ -837,11 +843,22 @@ export async function resolveRemoteOrJsonCall(options: {
       return { isBinary: true, contentType: ct, bytes: buf };
     }
 
+    const linkHeader = res.headers.get('link') || undefined;
     const text = await res.text();
     try {
-      return { isBinary: false, contentType: ct, data: text ? JSON.parse(text) : {} };
+      return {
+        isBinary: false,
+        contentType: ct,
+        data: text ? JSON.parse(text) : {},
+        ...(linkHeader ? { linkHeader } : {}),
+      };
     } catch {
-      return { isBinary: false, contentType: ct, data: text };
+      return {
+        isBinary: false,
+        contentType: ct,
+        data: text,
+        ...(linkHeader ? { linkHeader } : {}),
+      };
     }
   }
 
@@ -872,6 +889,7 @@ export async function resolveRemoteOrJsonCall(options: {
     contentType?: string;
     base64?: string;
     data?: unknown;
+    linkHeader?: string;
     error?: string;
   };
   if (!proxyRes.ok) {
@@ -888,6 +906,9 @@ export async function resolveRemoteOrJsonCall(options: {
     isBinary: false,
     contentType: proxyJson.contentType || 'application/json',
     data: proxyJson.data,
+    ...(typeof proxyJson.linkHeader === 'string' && proxyJson.linkHeader
+      ? { linkHeader: proxyJson.linkHeader }
+      : {}),
   };
 }
 
