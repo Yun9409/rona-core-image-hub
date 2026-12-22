@@ -119,8 +119,49 @@ export type CivitaiModelTypeFilter =
   | 'MotionModule'
   | 'Other';
 export type CivitaiBaseModelFilter = string;
-export type CivitaiSortOption = 'Most Downloaded' | 'Newest' | 'Highest Rated';
+export type CivitaiSortOption = 'Most Downloaded' | 'Highest Rated' | 'Newest';
 export type CivitaiPeriodOption = 'AllTime' | 'Day' | 'Week' | 'Month' | 'Year';
+export type CivitaiLoraTagFilter =
+  | ''
+  | 'character'
+  | 'style'
+  | 'slider'
+  | 'concept'
+  | 'clothing'
+  | 'poses'
+  | 'background'
+  | 'tool';
+export type CivitaiCheckpointTypeFilter = 'all' | 'Standard' | 'Trained' | 'Merge';
+
+export function isCivitaiLoraType(type?: string | null): boolean {
+  const norm = (type || '').trim().toLowerCase();
+  return norm === 'lora' || norm === 'locon' || norm === 'dora';
+}
+
+export const CIVITAI_LORA_TAG_OPTIONS: ReadonlyArray<{
+  value: CivitaiLoraTagFilter;
+  label: string;
+}> = [
+  { value: '', label: '전체' },
+  { value: 'character', label: 'Character' },
+  { value: 'style', label: 'Style' },
+  { value: 'slider', label: 'Slider' },
+  { value: 'concept', label: 'Concept' },
+  { value: 'clothing', label: 'Clothing' },
+  { value: 'poses', label: 'Pose' },
+  { value: 'background', label: 'Background' },
+  { value: 'tool', label: 'Detailer/Tool' },
+];
+
+export const CIVITAI_CHECKPOINT_TYPE_OPTIONS: ReadonlyArray<{
+  value: CivitaiCheckpointTypeFilter;
+  label: string;
+}> = [
+  { value: 'all', label: '전체' },
+  { value: 'Standard', label: 'Standard' },
+  { value: 'Trained', label: 'Trained' },
+  { value: 'Merge', label: 'Merge' },
+];
 
 export const CIVITAI_MODEL_TYPE_OPTIONS: ReadonlyArray<{
   value: CivitaiModelTypeFilter;
@@ -148,9 +189,9 @@ export const CIVITAI_SORT_OPTIONS: ReadonlyArray<{
   value: CivitaiSortOption;
   label: string;
 }> = [
-  { value: 'Most Downloaded', label: '다운로드순' },
+  { value: 'Most Downloaded', label: '최다 다운로드' },
+  { value: 'Highest Rated', label: '최고 평점' },
   { value: 'Newest', label: '최신순' },
-  { value: 'Highest Rated', label: '평점순' },
 ];
 
 export const CIVITAI_PERIOD_OPTIONS: ReadonlyArray<{
@@ -175,6 +216,8 @@ export interface ModelHubLaunchContext {
   civitaiBase?: CivitaiBaseModelFilter;
   civitaiSort?: CivitaiSortOption;
   civitaiPeriod?: CivitaiPeriodOption;
+  civitaiTag?: CivitaiLoraTagFilter;
+  civitaiCheckpointType?: CivitaiCheckpointTypeFilter;
   query?: string;
   nonce?: number;
 }
@@ -1833,12 +1876,48 @@ function extractCivitaiNextCursor(metadata?: {
   return null;
 }
 
+const CIVITAI_LORA_TAG_MATCH_KEYWORDS: Record<Exclude<CivitaiLoraTagFilter, ''>, readonly string[]> = {
+  character: ['character', 'anime character', 'celebrity', 'vtuber', 'cosplay', 'persona', 'original character'],
+  style: ['style', 'artstyle', 'art style', 'illustration', 'aesthetic', 'painterly', 'watercolor', 'sketch', 'anime style'],
+  slider: ['slider', 'sliders', 'leco'],
+  concept: ['concept', 'effect', 'lighting', 'mood', 'theme', 'composition', 'action'],
+  clothing: ['clothing', 'outfit', 'costume', 'dress', 'uniform', 'fashion', 'armor', 'lingerie', 'jacket', 'swimsuit'],
+  poses: ['poses', 'pose', 'sitting', 'standing', 'action', 'expression', 'angle'],
+  background: ['background', 'backgrounds', 'scenery', 'landscape', 'environment', 'interior', 'architecture', 'city', 'room'],
+  tool: ['tool', 'detail', 'detailer', 'enhancer', 'tweaker', 'fix', 'helper', 'offset', 'quality', 'hands', 'lighting'],
+};
+
+export function matchesCivitaiLoraTagItem(
+  item: { name?: string; tags?: string[] },
+  tag: CivitaiLoraTagFilter
+): boolean {
+  if (!tag) return true;
+  const keywords = CIVITAI_LORA_TAG_MATCH_KEYWORDS[tag] || [tag];
+  const normTags = (item.tags || []).map((t) => String(t || '').trim().toLowerCase()).filter(Boolean);
+  for (const t of normTags) {
+    if (t === tag) return true;
+    for (const kw of keywords) {
+      if (t === kw || (kw.length >= 4 && t.includes(kw))) return true;
+    }
+  }
+  const lowerName = String(item.name || '').toLowerCase();
+  if (lowerName) {
+    if (lowerName.includes(tag)) return true;
+    for (const kw of keywords) {
+      if (kw.length >= 4 && lowerName.includes(kw)) return true;
+    }
+  }
+  return false;
+}
+
 export async function searchCivitaiModelsPage(options: {
   query?: string;
   type?: CivitaiModelTypeFilter;
   baseModel?: CivitaiBaseModelFilter;
   sort?: CivitaiSortOption;
   period?: CivitaiPeriodOption;
+  tag?: CivitaiLoraTagFilter;
+  checkpointType?: CivitaiCheckpointTypeFilter;
   nsfw?: boolean;
   civitaiToken?: string;
   limit?: number;
@@ -1850,50 +1929,64 @@ export async function searchCivitaiModelsPage(options: {
     baseModel = 'all',
     sort = 'Most Downloaded',
     period = 'AllTime',
+    tag = '',
+    checkpointType = 'all',
     nsfw = false,
     civitaiToken,
     limit = 20,
     cursor = null,
   } = options;
 
-  const params = new URLSearchParams();
-  params.set('limit', String(Math.min(40, Math.max(1, limit))));
-  params.set('sort', sort);
-  params.set('period', period);
-  params.set('nsfw', nsfw ? 'true' : 'false');
-  if (type && type !== 'all') {
-    params.set('types', type);
-  }
   const cleanQuery = query.trim();
-  if (cleanQuery) {
-    // Note: Civitai v1 forbids combining `query` with `page` (returns HTTP 400),
-    // while `cursor` pagination works cleanly for both query and browse requests.
-    params.set('query', cleanQuery);
-  }
-  if (cursor && cursor.trim()) {
-    params.set('cursor', cursor.trim());
-  }
-  const cleanBase = (baseModel || '').trim();
-  if (cleanBase && cleanBase !== 'all') {
-    if (cleanBase === 'SDXL') {
-      params.append('baseModels', 'SDXL 1.0');
-    } else if (cleanBase === 'Flux') {
-      params.append('baseModels', 'Flux.1 D');
-      params.append('baseModels', 'Flux.1 S');
-    } else {
-      params.append('baseModels', cleanBase);
+  const effectiveLoraTag: CivitaiLoraTagFilter = isCivitaiLoraType(type) ? (tag || '') : '';
+  const effectiveCkptType: CivitaiCheckpointTypeFilter =
+    type === 'Checkpoint' ? (checkpointType || 'all') : 'all';
+  // Civitai /api/v1/models returns 0 results when `query` and `tag` are combined in the same request.
+  // Use server `tag` directly when browsing without query, and apply cursor-paged client+alias tag matching when query is set.
+  const useClientTagFilter = Boolean(cleanQuery && effectiveLoraTag);
+  const useClientStandardCkptFilter = effectiveCkptType === 'Standard';
+  const requestedLimit = Math.min(40, Math.max(1, limit));
+
+  const buildRequestUrl = (reqQuery: string, reqTag: string, reqCursor: string | null, reqLimit: number): string => {
+    const params = new URLSearchParams();
+    params.set('limit', String(Math.min(40, Math.max(1, reqLimit))));
+    params.set('sort', sort);
+    params.set('period', period);
+    params.set('nsfw', nsfw ? 'true' : 'false');
+    if (type && type !== 'all') {
+      params.set('types', type);
     }
-  }
+    if (reqQuery) {
+      // Civitai v1 forbids combining `query` with `page` (HTTP 400); strictly use `cursor` pagination.
+      params.set('query', reqQuery);
+    }
+    if (reqTag) {
+      params.set('tag', reqTag);
+    }
+    if (effectiveCkptType === 'Trained' || effectiveCkptType === 'Merge') {
+      params.set('checkpointType', effectiveCkptType);
+    }
+    if (reqCursor && reqCursor.trim()) {
+      params.set('cursor', reqCursor.trim());
+    }
+    const cleanBase = (baseModel || '').trim();
+    if (cleanBase && cleanBase !== 'all') {
+      if (cleanBase === 'SDXL') {
+        params.append('baseModels', 'SDXL 1.0');
+      } else if (cleanBase === 'Flux') {
+        params.append('baseModels', 'Flux.1 D');
+        params.append('baseModels', 'Flux.1 S');
+      } else if (cleanBase.toLowerCase() === 'z-image') {
+        params.append('baseModels', 'ZImageTurbo');
+        params.append('baseModels', 'ZImageBase');
+      } else {
+        params.append('baseModels', cleanBase);
+      }
+    }
+    return `https://civitai.com/api/v1/models?${params.toString()}`;
+  };
 
-  const url = `https://civitai.com/api/v1/models?${params.toString()}`;
-  const res = await resolveRemoteOrJsonCall({
-    targetUrl: url,
-    method: 'GET',
-    token: civitaiToken,
-    timeoutMs: 18000,
-  });
-
-  const payload = (res.data || {}) as {
+  type RawCivitaiResponse = {
     metadata?: {
       nextCursor?: string | number | null;
       nextPage?: string | null;
@@ -1913,6 +2006,7 @@ export async function searchCivitaiModelsPage(options: {
         description?: string;
         trainedWords?: string[];
         baseModel?: string;
+        baseModelType?: string;
         publishedAt?: string;
         downloadUrl?: string;
         images?: Array<{
@@ -1934,149 +2028,240 @@ export async function searchCivitaiModelsPage(options: {
     }>;
   };
 
-  const rawItems = Array.isArray(payload.items) ? payload.items : [];
-  const discoveredBaseModels: string[] = [];
-  for (const m of rawItems) {
-    for (const v of m?.modelVersions || []) {
-      const bm = (v?.baseModel || '').trim();
-      if (bm) discoveredBaseModels.push(bm);
+  const fetchOneRawPage = async (
+    reqQuery: string,
+    reqTag: string,
+    reqCursor: string | null,
+    reqLimit: number
+  ): Promise<RawCivitaiResponse> => {
+    const url = buildRequestUrl(reqQuery, reqTag, reqCursor, reqLimit);
+    const res = await resolveRemoteOrJsonCall({
+      targetUrl: url,
+      method: 'GET',
+      token: civitaiToken,
+      timeoutMs: 18000,
+    });
+    return (res.data || {}) as RawCivitaiResponse;
+  };
+
+  const mapRawItems = (rawItems: NonNullable<RawCivitaiResponse['items']>): CivitaiModelSearchItem[] => {
+    const discoveredBaseModels: string[] = [];
+    for (const m of rawItems) {
+      for (const v of m?.modelVersions || []) {
+        const bm = (v?.baseModel || '').trim();
+        if (bm) discoveredBaseModels.push(bm);
+      }
     }
-  }
-  if (discoveredBaseModels.length > 0) {
-    mergeAndCacheCivitaiBaseModels(discoveredBaseModels);
-  }
+    if (discoveredBaseModels.length > 0) {
+      mergeAndCacheCivitaiBaseModels(discoveredBaseModels);
+    }
 
-  const items = rawItems
-    .filter((m) => Boolean(m?.id && m?.name) && (nsfw || !m.nsfw))
-    .map((m) => {
-      const modelId = m.id!;
-      const modelName = (m.name || '').trim();
-      const modelType = m.type || (type && type !== 'all' ? type : 'Other');
-      const versions: CivitaiModelVersionItem[] = (m.modelVersions || [])
-        .filter((v) => Boolean(v?.id))
-        .slice(0, 8)
-        .map((v) => {
-          const verId = v.id!;
-          const verName = (v.name || 'v1.0').trim();
-          const verBase = (v.baseModel || '').trim() || 'SDXL';
-          const trainedWords = normalizeLoraTriggerWords(v.trainedWords);
-          const modelPlain = stripHtmlToPlainText(m.description || '');
-          const verPlain = stripHtmlToPlainText(v.description || '');
-          const combinedPlain = [verPlain, modelPlain].filter(Boolean).join('\n');
-          const modelDescriptionSummary = combinedPlain
-            ? combinedPlain.slice(0, 280).trim()
-            : undefined;
-          const recommendedStrength = extractRecommendedLoraStrengthFromText(combinedPlain);
-          const sourceUrl = `https://civitai.com/models/${modelId}?modelVersionId=${verId}`;
-
-          const candidateImgs = (v.images || []).filter((img) => {
-            if (!img?.url || img.type === 'video') return false;
-            if (!nsfw) {
-              if (img.nsfw === true) return false;
-              if (typeof img.nsfw === 'string' && img.nsfw !== 'None') return false;
-              if (typeof img.nsfwLevel === 'number' && img.nsfwLevel > 2) return false;
-            }
-            return true;
-          });
-          const thumb = candidateImgs[0]?.url;
-
-          const rawFiles = Array.isArray(v.files) ? v.files : [];
-          const validFiles = rawFiles.filter(
-            (f) => Boolean(f?.name) && f.type !== 'Training Data'
-          );
-          const effectiveFiles = validFiles.length > 0 ? validFiles : rawFiles;
-
-          const mappedFiles: CivitaiVersionFileItem[] = effectiveFiles
-            .filter((f) => Boolean(f?.name))
-            .map((f, idx) => {
-              const fName = (f.name || `civitai_${verId}.safetensors`).trim();
-              const sizeBytes = Math.max(0, Math.round((f.sizeKB || 0) * 1024));
-              const sizeMB = Math.max(1, Math.round(sizeBytes / (1024 * 1024)));
-              const sizeLabel = formatHubBytesLabel(sizeBytes);
-              const dlUrl =
-                f.downloadUrl ||
-                v.downloadUrl ||
-                `https://civitai.com/api/download/models/${verId}`;
-              const cls = classifyCivitaiTarget(
-                modelType,
-                verBase,
-                modelName,
-                fName,
-                f.type
-              );
-
-              const downloadItem: HubDownloadItem = {
-                id: `civitai-${modelId}-${verId}-${f.id || idx}`,
-                name: `${modelName} (${verName})`,
-                subtitle: `${verBase} · ${modelType}`,
-                source: 'civitai',
-                category: cls.category,
-                subdir: cls.sdCategory,
-                fileName: fName,
-                downloadUrl: dlUrl,
-                sizeLabel,
-                sizeMB,
-                baseArch: verBase as HubDownloadItem['baseArch'],
-                runtimeTag: cls.roleBadge,
-                targetRole: cls.targetRole,
-                targetVault: 'sd_vault',
-                sdCategory: cls.sdCategory,
-                civitaiModelId: modelId,
-                civitaiVersionId: verId,
-                civitaiType: modelType,
-                civitaiBaseModel: verBase,
-                thumbnailUrl: thumb,
-                ...(trainedWords.length > 0 ? { trainedWords } : {}),
-                ...(modelDescriptionSummary ? { modelDescriptionSummary } : {}),
-                ...(recommendedStrength !== undefined ? { recommendedStrength } : {}),
-                sourceUrl,
-              };
-
-              return {
-                id: f.id || idx,
-                name: fName,
-                sizeBytes,
-                sizeLabel,
-                downloadUrl: dlUrl,
-                primary: Boolean(f.primary || idx === 0),
-                format: f.metadata?.format,
-                fp: f.metadata?.fp,
-                downloadItem,
-              };
+    return rawItems
+      .filter((m) => Boolean(m?.id && m?.name) && (nsfw || !m.nsfw))
+      .filter((m) => {
+        if (useClientStandardCkptFilter) {
+          const vers = Array.isArray(m.modelVersions) ? m.modelVersions : [];
+          if (vers.length > 0) {
+            const hasStandard = vers.some((v) => {
+              const bmt = (v?.baseModelType || '').trim().toLowerCase();
+              return !bmt || bmt === 'standard';
             });
+            if (!hasStandard) return false;
+          }
+        }
+        if (effectiveLoraTag) {
+          if (useClientTagFilter) {
+            return matchesCivitaiLoraTagItem(m, effectiveLoraTag);
+          }
+        }
+        return true;
+      })
+      .map((m) => {
+        const modelId = m.id!;
+        const modelName = (m.name || '').trim();
+        const modelType = m.type || (type && type !== 'all' ? type : 'Other');
+        const versions: CivitaiModelVersionItem[] = (m.modelVersions || [])
+          .filter((v) => Boolean(v?.id))
+          .slice(0, 8)
+          .map((v) => {
+            const verId = v.id!;
+            const verName = (v.name || 'v1.0').trim();
+            const verBase = (v.baseModel || '').trim() || 'SDXL';
+            const trainedWords = normalizeLoraTriggerWords(v.trainedWords);
+            const modelPlain = stripHtmlToPlainText(m.description || '');
+            const verPlain = stripHtmlToPlainText(v.description || '');
+            const combinedPlain = [verPlain, modelPlain].filter(Boolean).join('\n');
+            const modelDescriptionSummary = combinedPlain
+              ? combinedPlain.slice(0, 280).trim()
+              : undefined;
+            const recommendedStrength = extractRecommendedLoraStrengthFromText(combinedPlain);
+            const sourceUrl = `https://civitai.com/models/${modelId}?modelVersionId=${verId}`;
 
-          return {
-            id: verId,
-            name: verName,
-            baseModel: verBase,
-            publishedAt: (v.publishedAt || '').slice(0, 10),
-            thumbnailUrl: thumb,
-            ...(trainedWords.length > 0 ? { trainedWords } : {}),
-            ...(v.description ? { description: v.description } : {}),
-            files: mappedFiles,
-          };
-        })
-        .filter((v) => v.files.length > 0);
+            const candidateImgs = (v.images || []).filter((img) => {
+              if (!img?.url || img.type === 'video') return false;
+              if (!nsfw) {
+                if (img.nsfw === true) return false;
+                if (typeof img.nsfw === 'string' && img.nsfw !== 'None') return false;
+                if (typeof img.nsfwLevel === 'number' && img.nsfwLevel > 2) return false;
+              }
+              return true;
+            });
+            const thumb = candidateImgs[0]?.url;
 
-      const firstThumb = versions.find((v) => v.thumbnailUrl)?.thumbnailUrl;
-      const primaryBase = versions[0]?.baseModel || '';
+            const rawFiles = Array.isArray(v.files) ? v.files : [];
+            const validFiles = rawFiles.filter(
+              (f) => Boolean(f?.name) && f.type !== 'Training Data'
+            );
+            const effectiveFiles = validFiles.length > 0 ? validFiles : rawFiles;
 
-      return {
-        id: modelId,
-        name: modelName,
-        type: modelType,
-        nsfw: Boolean(m.nsfw),
-        creator: m.creator?.username || 'Civitai',
-        downloads: m.stats?.downloadCount || 0,
-        likes: m.stats?.thumbsUpCount || 0,
-        tags: (m.tags || []).slice(0, 6),
-        baseModel: primaryBase,
-        thumbnailUrl: firstThumb,
-        versions,
-      };
-    })
-    .filter((m) => m.versions.length > 0);
+            const mappedFiles: CivitaiVersionFileItem[] = effectiveFiles
+              .filter((f) => Boolean(f?.name))
+              .map((f, idx) => {
+                const fName = (f.name || `civitai_${verId}.safetensors`).trim();
+                const sizeBytes = Math.max(0, Math.round((f.sizeKB || 0) * 1024));
+                const sizeMB = Math.max(1, Math.round(sizeBytes / (1024 * 1024)));
+                const sizeLabel = formatHubBytesLabel(sizeBytes);
+                const dlUrl =
+                  f.downloadUrl ||
+                  v.downloadUrl ||
+                  `https://civitai.com/api/download/models/${verId}`;
+                const cls = classifyCivitaiTarget(
+                  modelType,
+                  verBase,
+                  modelName,
+                  fName,
+                  f.type
+                );
 
+                const downloadItem: HubDownloadItem = {
+                  id: `civitai-${modelId}-${verId}-${f.id || idx}`,
+                  name: `${modelName} (${verName})`,
+                  subtitle: `${verBase} · ${modelType}`,
+                  source: 'civitai',
+                  category: cls.category,
+                  subdir: cls.sdCategory,
+                  fileName: fName,
+                  downloadUrl: dlUrl,
+                  sizeLabel,
+                  sizeMB,
+                  baseArch: verBase as HubDownloadItem['baseArch'],
+                  runtimeTag: cls.roleBadge,
+                  targetRole: cls.targetRole,
+                  targetVault: 'sd_vault',
+                  sdCategory: cls.sdCategory,
+                  civitaiModelId: modelId,
+                  civitaiVersionId: verId,
+                  civitaiType: modelType,
+                  civitaiBaseModel: verBase,
+                  thumbnailUrl: thumb,
+                  ...(trainedWords.length > 0 ? { trainedWords } : {}),
+                  ...(modelDescriptionSummary ? { modelDescriptionSummary } : {}),
+                  ...(recommendedStrength !== undefined ? { recommendedStrength } : {}),
+                  sourceUrl,
+                };
+
+                return {
+                  id: f.id || idx,
+                  name: fName,
+                  sizeBytes,
+                  sizeLabel,
+                  downloadUrl: dlUrl,
+                  primary: Boolean(f.primary || idx === 0),
+                  format: f.metadata?.format,
+                  fp: f.metadata?.fp,
+                  downloadItem,
+                };
+              });
+
+            return {
+              id: verId,
+              name: verName,
+              baseModel: verBase,
+              publishedAt: (v.publishedAt || '').slice(0, 10),
+              thumbnailUrl: thumb,
+              ...(trainedWords.length > 0 ? { trainedWords } : {}),
+              ...(v.description ? { description: v.description } : {}),
+              files: mappedFiles,
+            };
+          })
+          .filter((v) => v.files.length > 0);
+
+        const firstThumb = versions.find((v) => v.thumbnailUrl)?.thumbnailUrl;
+        const primaryBase = versions[0]?.baseModel || '';
+
+        return {
+          id: modelId,
+          name: modelName,
+          type: modelType,
+          nsfw: Boolean(m.nsfw),
+          creator: m.creator?.username || 'Civitai',
+          downloads: m.stats?.downloadCount || 0,
+          likes: m.stats?.thumbsUpCount || 0,
+          tags: (m.tags || []).slice(0, 8),
+          baseModel: primaryBase,
+          thumbnailUrl: firstThumb,
+          versions,
+        };
+      })
+      .filter((m) => m.versions.length > 0);
+  };
+
+  if (useClientTagFilter) {
+    const collected: CivitaiModelSearchItem[] = [];
+    const seenIds = new Set<number>();
+    let walkCursor: string | null = cursor;
+    let lastNextCursor: string | null = null;
+    const maxPages = 3;
+
+    for (let pageStep = 0; pageStep < maxPages; pageStep++) {
+      const payload = await fetchOneRawPage(cleanQuery, '', walkCursor, 40);
+      const rawItems = Array.isArray(payload.items) ? payload.items : [];
+      const mapped = mapRawItems(rawItems);
+      for (const item of mapped) {
+        if (!seenIds.has(item.id)) {
+          seenIds.add(item.id);
+          collected.push(item);
+        }
+      }
+      const nextC = extractCivitaiNextCursor(payload.metadata);
+      lastNextCursor = nextC && nextC !== walkCursor ? nextC : null;
+      if (collected.length >= requestedLimit || !lastNextCursor || rawItems.length === 0) {
+        break;
+      }
+      walkCursor = lastNextCursor;
+    }
+
+    // Fallback when initial query-only pass had 0 tag matches: combine query + tag keyword
+    if (collected.length === 0 && !cursor) {
+      const fallbackQuery = `${cleanQuery} ${effectiveLoraTag}`.trim();
+      const payload = await fetchOneRawPage(fallbackQuery, '', null, 40);
+      const rawItems = Array.isArray(payload.items) ? payload.items : [];
+      const mapped = mapRawItems(rawItems);
+      for (const item of mapped) {
+        if (!seenIds.has(item.id)) {
+          seenIds.add(item.id);
+          collected.push(item);
+        }
+      }
+      lastNextCursor = extractCivitaiNextCursor(payload.metadata);
+    }
+
+    return {
+      items: collected,
+      nextCursor: lastNextCursor,
+      hasMore: Boolean(lastNextCursor),
+    };
+  }
+
+  const serverTag = effectiveLoraTag;
+  const payload = await fetchOneRawPage(
+    cleanQuery,
+    serverTag,
+    cursor,
+    useClientStandardCkptFilter ? Math.max(requestedLimit, 30) : requestedLimit
+  );
+  const rawItems = Array.isArray(payload.items) ? payload.items : [];
+  const items = mapRawItems(rawItems);
   const nextCursor = extractCivitaiNextCursor(payload.metadata);
   return {
     items,
@@ -2091,6 +2276,8 @@ export async function searchCivitaiModels(options: {
   baseModel?: CivitaiBaseModelFilter;
   sort?: CivitaiSortOption;
   period?: CivitaiPeriodOption;
+  tag?: CivitaiLoraTagFilter;
+  checkpointType?: CivitaiCheckpointTypeFilter;
   nsfw?: boolean;
   civitaiToken?: string;
   limit?: number;
