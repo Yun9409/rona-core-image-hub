@@ -1340,17 +1340,3 @@ export interface KoraOnDevicePlugin {
   ): Promise<{ remove: () => Promise<void> }>;
 }
 
-
-import { getImageHubAdapters } from './adapters';
-
-export const KoraOnDevice: KoraOnDevicePlugin = new Proxy({} as KoraOnDevicePlugin, {
-  get(_t, prop) {
-    const impl = getImageHubAdapters().native.KoraOnDevice;
-    const val = impl ? impl[prop] : undefined;
-    return typeof val === 'function' ? val.bind(impl) : val;
-  },
-});
-
-export function isNativeAndroidApp(): boolean { return getImageHubAdapters().native.isNativeAndroidApp(); }
-export function getLocalSdAuthToken(): string { return getImageHubAdapters().native.getLocalSdAuthToken(); }
-export function setLocalSdAuthToken(token?: string, port?: number): void { getImageHubAdapters().native.setLocalSdAuthToken(token, port); }
