@@ -56,12 +56,13 @@ import {
   sanitizeBearerToken,
   sendLocalLlmChat,
 } from './localBackends';
-import {
+import { imageHubNativeBridge } from './adapters';
+const {
   getLocalSdAuthToken,
   isNativeAndroidApp,
   KoraOnDevice,
   setLocalSdAuthToken,
-} from './nativeBridge';
+} = imageHubNativeBridge;
 import {
   dedicateResourcesForLocalImageGeneration,
   hasActiveLocalImageSlot,

@@ -17,13 +17,13 @@ import type {
   SdTriState,
 } from './types/studio';
 import { resolveGalleryPosterUrl } from './imageGalleryIdb';
-import {
-  isNativeAndroidApp,
-  KoraOnDevice,
-  type PickedSdVaultFile,
-  type SdVaultCategory,
-  type SdVaultFileEntry,
+import { imageHubNativeBridge } from './adapters';
+import type {
+  PickedSdVaultFile,
+  SdVaultCategory,
+  SdVaultFileEntry,
 } from './nativeBridge';
+const { isNativeAndroidApp, KoraOnDevice } = imageHubNativeBridge;
 
 export const SD_MODELS_REGISTRY_KEY = 'kora_sd_models_registry';
 

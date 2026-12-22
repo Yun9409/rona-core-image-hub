@@ -1,3 +1,4 @@
+import { getImageHubAdapters, imageHubNativeBridge } from './adapters';
 import type { EngineSettings, LocalModel } from './types/studio';
 import { normalizeUrl, parseExtraHeadersJson } from './localBackends';
 import {
@@ -94,6 +95,7 @@ export type HuggingFaceSearchFilter =
   | 'gguf'
   | 'litert'
   | 'sd_dit'
+  | 'video'
   | 'lora'
   | 'vae'
   | 'encoder'
@@ -164,7 +166,7 @@ export const CIVITAI_PERIOD_OPTIONS: ReadonlyArray<{
 
 export interface ModelHubLaunchContext {
   tab: 'huggingface' | 'civitai' | 'manage';
-  mode?: 'all' | 'llm' | 'image' | 'lora' | 'vae' | 'encoder' | 'draft';
+  mode?: 'all' | 'llm' | 'image' | 'video' | 'lora' | 'vae' | 'encoder' | 'draft';
   manageCategory?: 'all' | 'llm' | 'mmproj' | 'image' | 'lora' | 'vae' | 'encoder';
   draftForMainModel?: string;
   hfFilter?: HuggingFaceSearchFilter;
@@ -175,6 +177,61 @@ export interface ModelHubLaunchContext {
   civitaiPeriod?: CivitaiPeriodOption;
   query?: string;
   nonce?: number;
+}
+
+const ALLOWED_HF_LAUNCH_FILTERS = new Set<HuggingFaceSearchFilter>([
+  'all',
+  'gguf',
+  'litert',
+  'sd_dit',
+  'video',
+  'lora',
+  'vae',
+  'encoder',
+  'onnx_tflite',
+]);
+
+export function parseModelHubLaunchParams(
+  params: Record<string, unknown>
+): ModelHubLaunchContext {
+  const tab: ModelHubLaunchContext['tab'] =
+    params.tab === 'civitai' || params.tab === 'manage' ? params.tab : 'huggingface';
+  const rawMode = params.mode;
+  const mode: ModelHubLaunchContext['mode'] =
+    rawMode === 'all' ||
+    rawMode === 'llm' ||
+    rawMode === 'image' ||
+    rawMode === 'video' ||
+    rawMode === 'lora' ||
+    rawMode === 'vae' ||
+    rawMode === 'encoder' ||
+    rawMode === 'draft'
+      ? rawMode
+      : 'image';
+  const rawFilter = typeof params.hfFilter === 'string' ? params.hfFilter.trim() : '';
+  let hfFilter: HuggingFaceSearchFilter | undefined = ALLOWED_HF_LAUNCH_FILTERS.has(
+    rawFilter as HuggingFaceSearchFilter
+  )
+    ? (rawFilter as HuggingFaceSearchFilter)
+    : undefined;
+  if (!hfFilter && mode === 'video') {
+    hfFilter = 'video';
+  }
+  const query = typeof params.query === 'string' ? params.query.trim() : undefined;
+  const hfSort: HuggingFaceSortOption | undefined =
+    params.hfSort === 'downloads' ||
+    params.hfSort === 'likes' ||
+    params.hfSort === 'lastModified'
+      ? params.hfSort
+      : undefined;
+
+  return {
+    tab,
+    mode,
+    ...(hfFilter ? { hfFilter } : {}),
+    ...(hfSort ? { hfSort } : {}),
+    ...(query !== undefined ? { query } : {}),
+  };
 }
 
 const IMAGE_DIFFUSION_TAG_SET = new Set([
@@ -326,6 +383,397 @@ export interface HuggingFaceRepoSearchItem {
   pipelineTag?: string;
   gated?: boolean | string;
   lastModified: string;
+  fileCount?: number;
+  approxSizeBytes?: number;
+  hasGguf?: boolean;
+  videoTaskBadges?: Array<'T2V' | 'I2V' | 'V2V'>;
+}
+
+export interface NeodragonAssetClassification {
+  isCoreVideo: boolean;
+  isSsd1bFirstFrame: boolean;
+  sdCategory: 'checkpoints' | 'vae' | 'encoders';
+  targetRole: 'sd_dit' | 'sd_vae' | 'sd_encoder';
+  roleBadge: string;
+}
+
+export function isNeodragonLiteRtRepo(repoId: string): boolean {
+  const low = (repoId || '').trim().toLowerCase();
+  return low === 'litert-community/neo_dragon' || /neo[-_]?dragon/i.test(low);
+}
+
+export function classifyNeodragonFile(filePath: string): NeodragonAssetClassification | null {
+  const base = (filePath.split('/').pop() || filePath).toLowerCase();
+  if (/^dit_stage[0-2].*\.tflite$/i.test(base)) {
+    return {
+      isCoreVideo: true,
+      isSsd1bFirstFrame: false,
+      sdCategory: 'checkpoints',
+      targetRole: 'sd_dit',
+      roleBadge: 'Neodragon DiT',
+    };
+  }
+  if (/^causal_video_vae_(encoder|decoder).*\.tflite$/i.test(base)) {
+    return {
+      isCoreVideo: true,
+      isSsd1bFirstFrame: false,
+      sdCategory: 'vae',
+      targetRole: 'sd_vae',
+      roleBadge: 'Neodragon VAE',
+    };
+  }
+  if (/^(dt5_text_encoder|context_adapter|clip_l_text_encoder|clip_g_text_encoder).*\.tflite$/i.test(base)) {
+    return {
+      isCoreVideo: true,
+      isSsd1bFirstFrame: false,
+      sdCategory: 'encoders',
+      targetRole: 'sd_encoder',
+      roleBadge: 'Neodragon 인코더',
+    };
+  }
+  if (base === 'clip_vocab.json' || base === 'clip_merges.txt' || base === 't5_spiece.model') {
+    return {
+      isCoreVideo: true,
+      isSsd1bFirstFrame: false,
+      sdCategory: 'encoders',
+      targetRole: 'sd_encoder',
+      roleBadge: 'Neodragon 토크나이저',
+    };
+  }
+  if (/^ssd_1b_unet.*\.tflite$/i.test(base)) {
+    return {
+      isCoreVideo: false,
+      isSsd1bFirstFrame: true,
+      sdCategory: 'checkpoints',
+      targetRole: 'sd_dit',
+      roleBadge: 'T2V 첫 프레임 UNet',
+    };
+  }
+  if (/^ssd_1b_vae_decoder.*\.tflite$/i.test(base)) {
+    return {
+      isCoreVideo: false,
+      isSsd1bFirstFrame: true,
+      sdCategory: 'vae',
+      targetRole: 'sd_vae',
+      roleBadge: 'T2V 첫 프레임 VAE',
+    };
+  }
+  if (/^ssd_1b_clip_[lg].*\.tflite$/i.test(base)) {
+    return {
+      isCoreVideo: false,
+      isSsd1bFirstFrame: true,
+      sdCategory: 'encoders',
+      targetRole: 'sd_encoder',
+      roleBadge: 'T2V 첫 프레임 CLIP',
+    };
+  }
+  return null;
+}
+
+const CORE_VIDEO_PIPELINE_TAGS = ['text-to-video', 'image-to-video', 'video-to-video'] as const;
+const CORE_VIDEO_PIPELINE_SET = new Set<string>(CORE_VIDEO_PIPELINE_TAGS);
+const CORE_VIDEO_REPO_RE =
+  /(wan[-_. ]?2(\.2|\.1)?|minimax[-_. ]?h3|neo[-_. ]?dragon|ltx[-_. ]?video|hunyuan[-_. ]?video|cogvideo|mochi[-_. ]?1|skyreels|framepack|allegro|ti2v|i2v|t2v|v2v|text[-_ ]?to[-_ ]?video|image[-_ ]?to[-_ ]?video|video[-_ ]?to[-_ ]?video)/i;
+const CORE_HF_API_TIMEOUT_MS = 12000;
+
+function isVideoRepoEntry(repo: { repoId: string; tags?: string[]; pipelineTag?: string }): boolean {
+  const pipe = (repo.pipelineTag || '').trim().toLowerCase();
+  if (CORE_VIDEO_PIPELINE_SET.has(pipe)) return true;
+  const tags = (repo.tags || []).map((t) => t.toLowerCase());
+  if (tags.some((t) => CORE_VIDEO_PIPELINE_SET.has(t))) return true;
+  return CORE_VIDEO_REPO_RE.test(`${repo.repoId} ${tags.join(' ')}`);
+}
+
+function inferVideoBadgesForRepo(repo: {
+  repoId: string;
+  tags?: string[];
+  pipelineTag?: string;
+}): Array<'T2V' | 'I2V' | 'V2V'> {
+  const badges = new Set<'T2V' | 'I2V' | 'V2V'>();
+  const pipe = (repo.pipelineTag || '').trim().toLowerCase();
+  const normTags = (repo.tags || []).map((t) => t.toLowerCase());
+  const text = `${repo.repoId} ${pipe} ${normTags.join(' ')}`.toLowerCase();
+  if (pipe === 'text-to-video' || normTags.includes('text-to-video')) badges.add('T2V');
+  if (pipe === 'image-to-video' || normTags.includes('image-to-video')) badges.add('I2V');
+  if (pipe === 'video-to-video' || normTags.includes('video-to-video')) badges.add('V2V');
+  if (/\bti2v\b|t2v.*i2v|i2v.*t2v/i.test(text)) {
+    badges.add('T2V');
+    badges.add('I2V');
+  } else {
+    if (/(^|[^a-z0-9])t2v([^a-z0-9]|$)/i.test(text)) badges.add('T2V');
+    if (/(^|[^a-z0-9])i2v([^a-z0-9]|$)/i.test(text)) badges.add('I2V');
+    if (/(^|[^a-z0-9])v2v([^a-z0-9]|$)/i.test(text)) badges.add('V2V');
+  }
+  if (badges.size === 0 && (/minimax[-_. ]?h3/i.test(text) || /neo[-_. ]?dragon/i.test(text))) {
+    badges.add('T2V');
+    badges.add('I2V');
+  }
+  return Array.from(badges);
+}
+
+function hasGgufHintEntry(repo: { repoId: string; tags?: string[]; hasGguf?: boolean }): boolean {
+  if (typeof repo.hasGguf === 'boolean') return repo.hasGguf;
+  if ((repo.repoId || '').toLowerCase().includes('gguf')) return true;
+  return (repo.tags || []).some((t) => t.toLowerCase() === 'gguf');
+}
+
+async function fetchCoreHfApiJson(
+  targetUrl: string,
+  hfToken?: string,
+  fetcher?: typeof fetch,
+  signal?: AbortSignal,
+  timeoutMs = CORE_HF_API_TIMEOUT_MS
+): Promise<{ data: unknown; linkHeader?: string | null }> {
+  const http = getImageHubAdapters().http;
+  const cleanToken = http.sanitizeBearerToken(hfToken || '');
+  const useDirect = Boolean(fetcher) || typeof window === 'undefined' || imageHubNativeBridge.isNativeAndroidApp();
+  const activeFetch = fetcher || globalThis.fetch;
+
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => ctrl.abort();
+  if (signal) {
+    if (signal.aborted) ctrl.abort();
+    else signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          ctrl.abort();
+        }, timeoutMs)
+      : null;
+
+  try {
+    if (useDirect) {
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (cleanToken) headers.Authorization = `Bearer ${cleanToken}`;
+      const res = await activeFetch(targetUrl, { method: 'GET', headers, signal: ctrl.signal });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(`HTTP ${res.status}${errText ? `: ${errText.slice(0, 260)}` : ''}`);
+      }
+      const data = await res.json();
+      return { data, linkHeader: res.headers.get('link') };
+    }
+    const proxyRes = await activeFetch('/api/image/proxy', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...http.getWebProxyAuthHeaders(),
+      },
+      body: JSON.stringify({
+        targetUrl,
+        method: 'GET',
+        token: cleanToken,
+        extraHeaders: {},
+        expectBinary: false,
+      }),
+      signal: ctrl.signal,
+    });
+    const proxyJson = (await proxyRes.json().catch(() => ({}))) as {
+      error?: string;
+      data?: unknown;
+      linkHeader?: string;
+    };
+    if (!proxyRes.ok) {
+      throw new Error(proxyJson.error || `HTTP ${proxyRes.status}`);
+    }
+    return {
+      data: proxyJson.data,
+      linkHeader: typeof proxyJson.linkHeader === 'string' ? proxyJson.linkHeader : null,
+    };
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`Hugging Face 요청 시간 초과 (${Math.round(timeoutMs / 1000)}초)`);
+    }
+    throw err;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+function buildCoreVideoHfSearchUrl(opts: {
+  search?: string;
+  pipelineTag?: string;
+  sort: HuggingFaceSortOption;
+  limit: number;
+  cursor?: string | null;
+}): string {
+  const params = new URLSearchParams({
+    sort: opts.sort,
+    direction: '-1',
+    limit: String(opts.limit),
+  });
+  if (opts.search) params.set('search', opts.search);
+  if (opts.pipelineTag) params.set('pipeline_tag', opts.pipelineTag);
+  if (opts.cursor && opts.cursor.trim()) params.set('cursor', opts.cursor.trim());
+  for (const field of ['downloads', 'likes', 'lastModified', 'pipeline_tag', 'tags', 'gated', 'siblings']) {
+    params.append('expand[]', field);
+  }
+  return `https://huggingface.co/api/models?${params.toString()}`;
+}
+
+async function fetchNeodragonLiteRtRepoFiles(
+  repoId: string,
+  hfToken?: string,
+  fetcher?: typeof fetch,
+  signal?: AbortSignal
+): Promise<HuggingFaceRepoFile[]> {
+  const treeUrl = `https://huggingface.co/api/models/${encodeURIComponent(repoId).replace(/%2F/gi, '/')}/tree/main`;
+  const res = await fetchCoreHfApiJson(treeUrl, hfToken, fetcher, signal);
+  const rawList = Array.isArray(res.data)
+    ? (res.data as Array<{ type?: string; path?: string; size?: number; lfs?: { size?: number } }>)
+    : [];
+  const mapped: HuggingFaceRepoFile[] = [];
+  for (const entry of rawList) {
+    if (entry.type !== 'file' || !entry.path) continue;
+    const cls = classifyNeodragonFile(entry.path);
+    if (!cls) continue;
+    const size = Number(entry.lfs?.size ?? entry.size ?? 0);
+    mapped.push({
+      path: entry.path,
+      size: Number.isFinite(size) ? size : 0,
+      downloadUrl: `https://huggingface.co/${repoId}/resolve/main/${entry.path}`,
+      targetRole: cls.targetRole,
+      targetVault: 'sd_vault',
+      sdCategory: cls.sdCategory,
+      roleBadge: cls.roleBadge,
+    });
+  }
+  mapped.sort((a, b) => {
+    const ca = classifyNeodragonFile(a.path);
+    const cb = classifyNeodragonFile(b.path);
+    const rankA = ca?.isCoreVideo ? 0 : 1;
+    const rankB = cb?.isCoreVideo ? 0 : 1;
+    if (rankA !== rankB) return rankA - rankB;
+    return a.path.localeCompare(b.path);
+  });
+  return mapped;
+}
+
+export async function searchHuggingFaceVideoModelsPage(options: {
+  query: string;
+  hfToken?: string;
+  limit?: number;
+  sort?: HuggingFaceSortOption;
+  cursor?: string | null;
+  fetcher?: typeof fetch;
+  signal?: AbortSignal;
+}): Promise<HuggingFaceSearchPageResult> {
+  const {
+    query,
+    hfToken,
+    limit = 20,
+    sort = 'downloads',
+    cursor = null,
+    fetcher,
+    signal,
+  } = options;
+  const rawQuery = query.trim();
+  const fetchLimit = Math.min(60, Math.max(limit * 2, 20));
+
+  type RawItem = {
+    id?: string;
+    modelId?: string;
+    downloads?: number;
+    likes?: number;
+    tags?: string[];
+    pipeline_tag?: string;
+    gated?: boolean | string;
+    lastModified?: string;
+    siblings?: Array<{ rfilename?: string; size?: number; lfs?: { size?: number } }>;
+  };
+
+  const toVideoItem = (raw: RawItem): HuggingFaceRepoSearchItem | null => {
+    const repoId = raw.id || raw.modelId || '';
+    if (!repoId) return null;
+    const tags = Array.isArray(raw.tags) ? raw.tags : [];
+    const siblings = Array.isArray(raw.siblings) ? raw.siblings : [];
+    const modelFiles = siblings.filter((s) =>
+      /\.(gguf|safetensors|sft|ckpt|bin|onnx|tflite|litertlm|task)$/i.test((s.rfilename || '').toLowerCase())
+    );
+    const targetFiles = modelFiles.length > 0 ? modelFiles : siblings;
+    let totalBytes = 0;
+    for (const f of targetFiles) {
+      const sz = Number(f.size ?? f.lfs?.size ?? 0);
+      if (Number.isFinite(sz) && sz > 0) totalBytes += sz;
+    }
+    const hasGgufFile = siblings.some((s) => (s.rfilename || '').toLowerCase().endsWith('.gguf'));
+    return {
+      repoId,
+      downloads: raw.downloads || 0,
+      likes: raw.likes || 0,
+      tags,
+      pipelineTag: raw.pipeline_tag,
+      gated: raw.gated,
+      lastModified: (raw.lastModified || '').slice(0, 10),
+      ...(siblings.length > 0 ? { fileCount: modelFiles.length > 0 ? modelFiles.length : siblings.length } : {}),
+      ...(totalBytes > 0 ? { approxSizeBytes: totalBytes } : {}),
+      hasGguf: hasGgufFile || hasGgufHintEntry({ repoId, tags }),
+      videoTaskBadges: inferVideoBadgesForRepo({ repoId, tags, pipelineTag: raw.pipeline_tag }),
+    };
+  };
+
+  if (rawQuery) {
+    const url = buildCoreVideoHfSearchUrl({ search: rawQuery, sort, limit: fetchLimit, cursor });
+    const res = await fetchCoreHfApiJson(url, hfToken, fetcher, signal);
+    const list = Array.isArray(res.data) ? (res.data as RawItem[]) : [];
+    const nextCursor = extractHuggingFaceNextCursor(res.linkHeader ?? undefined);
+    const lowerQ = rawQuery.toLowerCase();
+    const mapped = list
+      .map(toVideoItem)
+      .filter((item): item is HuggingFaceRepoSearchItem => {
+        if (!item) return false;
+        if (item.repoId.toLowerCase().includes(lowerQ)) return true;
+        if (isVideoRepoEntry(item)) return true;
+        return (item.pipelineTag || '').toLowerCase() !== 'text-generation';
+      })
+      .slice(0, limit);
+    return {
+      items: mapped,
+      nextCursor,
+      hasMore: Boolean(nextCursor) || list.length >= fetchLimit,
+    };
+  }
+
+  const perCallLimit = Math.min(30, Math.max(limit, 12));
+  const urls = [
+    ...CORE_VIDEO_PIPELINE_TAGS.map((tag) => buildCoreVideoHfSearchUrl({ pipelineTag: tag, sort, limit: perCallLimit })),
+    buildCoreVideoHfSearchUrl({ search: 'Wan2.2 GGUF', sort, limit: perCallLimit }),
+    buildCoreVideoHfSearchUrl({ search: 'Neo_Dragon', sort, limit: 8 }),
+  ];
+  const settled = await Promise.allSettled(urls.map((u) => fetchCoreHfApiJson(u, hfToken, fetcher, signal)));
+  const byRepo = new Map<string, HuggingFaceRepoSearchItem>();
+  let anySucceeded = false;
+  for (const outcome of settled) {
+    if (outcome.status !== 'fulfilled') continue;
+    anySucceeded = true;
+    const list = Array.isArray(outcome.value.data) ? (outcome.value.data as RawItem[]) : [];
+    for (const raw of list) {
+      const item = toVideoItem(raw);
+      if (!item || !isVideoRepoEntry(item)) continue;
+      if (!byRepo.has(item.repoId)) byRepo.set(item.repoId, item);
+    }
+  }
+  if (!anySucceeded) {
+    const firstRejection = settled.find((s): s is PromiseRejectedResult => s.status === 'rejected');
+    if (firstRejection) throw firstRejection.reason;
+  }
+  const merged = Array.from(byRepo.values())
+    .sort((a, b) => {
+      if (sort === 'likes') return (b.likes || 0) - (a.likes || 0);
+      if (sort === 'lastModified') return (b.lastModified || '').localeCompare(a.lastModified || '');
+      return (b.downloads || 0) - (a.downloads || 0);
+    })
+    .slice(0, limit);
+
+  return {
+    items: merged,
+    nextCursor: null,
+    hasMore: byRepo.size > limit,
+  };
 }
 
 export interface HuggingFaceRepoFile {
@@ -632,7 +1080,12 @@ export async function searchHuggingFaceModelsPage(options: {
   filter?: HuggingFaceSearchFilter;
   sort?: HuggingFaceSortOption;
   cursor?: string | null;
+  fetcher?: typeof fetch;
+  signal?: AbortSignal;
 }): Promise<HuggingFaceSearchPageResult> {
+  if (options.filter === 'video') {
+    return searchHuggingFaceVideoModelsPage(options);
+  }
   const {
     query,
     hfToken,
@@ -759,15 +1212,21 @@ export async function searchHuggingFaceModelsPage(options: {
       }
       return true;
     })
-    .map((item) => ({
-      repoId: item.id || item.modelId || '',
-      downloads: item.downloads || 0,
-      likes: item.likes || 0,
-      tags: item.tags || [],
-      pipelineTag: item.pipeline_tag,
-      gated: item.gated,
-      lastModified: (item.lastModified || '').slice(0, 10),
-    }))
+    .map((item) => {
+      const repoId = item.id || item.modelId || '';
+      const tags = item.tags || [];
+      return {
+        repoId,
+        downloads: item.downloads || 0,
+        likes: item.likes || 0,
+        tags,
+        pipelineTag: item.pipeline_tag,
+        gated: item.gated,
+        lastModified: (item.lastModified || '').slice(0, 10),
+        hasGguf: hasGgufHintEntry({ repoId, tags }),
+        videoTaskBadges: inferVideoBadgesForRepo({ repoId, tags, pipelineTag: item.pipeline_tag }),
+      };
+    })
     .slice(0, limit);
 
   return {
@@ -798,12 +1257,23 @@ export async function fetchHuggingFaceRepoFiles(
   repoId: string,
   hfToken?: string,
   filter: HuggingFaceSearchFilter = 'all',
-  hintTags: string[] = []
+  hintTags: string[] = [],
+  fetcher?: typeof fetch,
+  signal?: AbortSignal
 ): Promise<HuggingFaceRepoFile[]> {
+  if (isNeodragonLiteRtRepo(repoId)) {
+    const neoFiles = await fetchNeodragonLiteRtRepoFiles(repoId, hfToken, fetcher, signal).catch(() => []);
+    if (neoFiles.length > 0) {
+      return neoFiles;
+    }
+  }
+  const effectiveFilter: HuggingFaceSearchFilter = filter === 'video' ? 'sd_dit' : filter;
+  const effectiveHintTags =
+    filter === 'video' ? Array.from(new Set([...hintTags, 'text-to-video', 'video'])) : hintTags;
   // Primary: /api/models/{repoId}?blobs=true (works on any default branch, includes file sizes & gated check)
   const modelMetaUrl = `https://huggingface.co/api/models/${repoId}?blobs=true`;
   let rawEntries: Array<{ path: string; size: number }> = [];
-  let mergedTags: string[] = [...hintTags];
+  let mergedTags: string[] = [...effectiveHintTags];
 
   const metaRes = await resolveRemoteOrJsonCall({
     targetUrl: modelMetaUrl,
@@ -860,22 +1330,22 @@ export async function fetchHuggingFaceRepoFiles(
       if (!f.path) return false;
       const lower = f.path.toLowerCase();
       const base = lower.split('/').pop() || lower;
-      if (filter === 'gguf') {
+      if (effectiveFilter === 'gguf') {
         if (!lower.endsWith('.gguf')) return false;
         if (isImageDiffusionText(lower) && !base.includes('mmproj')) return false;
-      } else if (filter === 'litert') {
+      } else if (effectiveFilter === 'litert') {
         if (!/\.(litertlm|task)$/i.test(lower)) return false;
-      } else if (filter === 'sd_dit') {
+      } else if (effectiveFilter === 'sd_dit') {
         if (!(/\.(safetensors|sft|gguf|ckpt)$/i.test(lower) || base === 'tokenizer.json')) {
           return false;
         }
-      } else if (filter === 'lora' || filter === 'vae') {
+      } else if (effectiveFilter === 'lora' || effectiveFilter === 'vae') {
         if (!/\.(safetensors|sft|ckpt)$/i.test(lower)) return false;
-      } else if (filter === 'encoder') {
+      } else if (effectiveFilter === 'encoder') {
         if (!(/\.(safetensors|sft|gguf|ckpt)$/i.test(lower) || base === 'tokenizer.json')) {
           return false;
         }
-      } else if (filter === 'onnx_tflite') {
+      } else if (effectiveFilter === 'onnx_tflite') {
         if (!/\.(onnx|tflite)$/i.test(lower)) return false;
       } else {
         if (
@@ -890,7 +1360,14 @@ export async function fetchHuggingFaceRepoFiles(
       return true;
     })
     .map((f) => {
-      const cls = classifyHuggingFaceFile(repoId, f.path, mergedTags, filter);
+      const cls = classifyHuggingFaceFile(repoId, f.path, mergedTags, effectiveFilter);
+      const lowerPath = f.path.toLowerCase();
+      const roleBadge =
+        filter === 'video' && (cls.targetRole === 'sd_dit' || cls.targetRole === 'sd_checkpoint')
+          ? lowerPath.endsWith('.gguf')
+            ? '영상 GGUF'
+            : '영상 모델'
+          : cls.roleBadge;
       return {
         path: f.path,
         size: f.size || 0,
@@ -901,7 +1378,7 @@ export async function fetchHuggingFaceRepoFiles(
         targetRole: cls.targetRole,
         targetVault: cls.targetVault,
         sdCategory: cls.sdCategory,
-        roleBadge: cls.roleBadge,
+        roleBadge,
       };
     })
     .sort((a, b) => (a.size || Number.MAX_SAFE_INTEGER) - (b.size || Number.MAX_SAFE_INTEGER))

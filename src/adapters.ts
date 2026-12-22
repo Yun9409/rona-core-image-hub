@@ -1,3 +1,5 @@
+import type { KoraOnDevicePlugin } from './nativeBridge';
+
 export interface ImageHubAdapters {
   native: {
     isNativeAndroidApp: () => boolean;
@@ -109,3 +111,18 @@ export function configureImageHubAdapters(partial: {
 export function getImageHubAdapters(): ImageHubAdapters {
   return currentAdapters;
 }
+
+/** Adapter-injected KoraOnDevice bridge accessor (avoids bundling a duplicate nativeBridge runtime). */
+export const imageHubNativeBridge = {
+  KoraOnDevice: new Proxy({} as KoraOnDevicePlugin, {
+    get(_target, prop) {
+      const impl = currentAdapters.native.KoraOnDevice;
+      const value = impl?.[prop as keyof typeof impl];
+      return typeof value === 'function' ? value.bind(impl) : value;
+    },
+  }),
+  isNativeAndroidApp: (): boolean => currentAdapters.native.isNativeAndroidApp(),
+  getLocalSdAuthToken: (): string => currentAdapters.native.getLocalSdAuthToken(),
+  setLocalSdAuthToken: (token?: string, port?: number): void =>
+    currentAdapters.native.setLocalSdAuthToken(token, port),
+};

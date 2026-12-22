@@ -1,7 +1,8 @@
 import { Capacitor } from '@capacitor/core';
 import type { GallerySourceType, GeneratedImageItem } from './types/studio';
 import { getNativeWebViewFetch } from './localBackends';
-import { KoraOnDevice, isNativeAndroidApp } from './nativeBridge';
+import { imageHubNativeBridge } from './adapters';
+const { KoraOnDevice, isNativeAndroidApp } = imageHubNativeBridge;
 
 const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v)(\?|#|$)/i;
 
@@ -651,6 +652,7 @@ export async function syncUnifiedGalleryFromNative(
       try {
         const drained = await KoraOnDevice.drainCapturedWebUiImages({ deferDelete: true });
         const drainedList = Array.isArray(drained?.images) ? drained.images : [];
+        const pendingCaptureItems: Array<{ item: GeneratedImageItem; queueKey?: string }> = [];
         for (const img of drainedList) {
           if (!img) continue;
           const id = img.id || '';
@@ -705,13 +707,36 @@ export async function syncUnifiedGalleryFromNative(
             if (img.queueKey) ackedQueueKeys.push(img.queueKey);
             continue;
           }
+          registerSeenKeys(item);
+          pendingCaptureItems.push({ item, queueKey: img.queueKey });
+        }
+        if (pendingCaptureItems.length > 0) {
           try {
-            const metaItem = await saveGalleryImageToIdb(item);
-            registerSeenKeys(metaItem);
-            if (img.queueKey) ackedQueueKeys.push(img.queueKey);
-            allNewItems.push(metaItem);
+            const savedMeta = await saveGalleryImagesBatchToIdb(
+              pendingCaptureItems.map((entry) => entry.item),
+            );
+            const savedIds = new Set(savedMeta.map((m) => m.id));
+            for (const metaItem of savedMeta) {
+              registerSeenKeys(metaItem);
+              allNewItems.push(metaItem);
+            }
+            for (const entry of pendingCaptureItems) {
+              if (entry.queueKey && savedIds.has(entry.item.id)) {
+                ackedQueueKeys.push(entry.queueKey);
+              }
+            }
           } catch {
-            // Skip failed item without acking its queueKey so it isn't deleted prematurely
+            // Fallback per-item persistence so partial failures don't drop the whole queue
+            for (const entry of pendingCaptureItems) {
+              try {
+                const metaItem = await saveGalleryImageToIdb(entry.item);
+                registerSeenKeys(metaItem);
+                if (entry.queueKey) ackedQueueKeys.push(entry.queueKey);
+                allNewItems.push(metaItem);
+              } catch {
+                // Skip failed item without acking its queueKey so it isn't deleted prematurely
+              }
+            }
           }
         }
         if (allNewItems.length > 0) {
@@ -799,6 +824,7 @@ export async function syncUnifiedGalleryFromNative(
           hasMore = Boolean(scanned?.hasMore);
           const batchImages = Array.isArray(scanned?.images) ? scanned.images : [];
           let batchAdded = 0;
+          const pendingScanItems: GeneratedImageItem[] = [];
 
           for (const img of batchImages) {
             if (!img || !img.id) continue;
@@ -852,18 +878,29 @@ export async function syncUnifiedGalleryFromNative(
               seenIds.add(item.id);
               continue;
             }
-            // Re-check tombstone right before saving in case user deleted concurrently while awaiting
-            if (isGalleryItemTombstoned(target)) {
-              seenIds.add(item.id);
-              continue;
-            }
+            registerSeenKeys(item);
+            pendingScanItems.push(item);
+          }
+
+          if (pendingScanItems.length > 0) {
             try {
-              const metaItem = await saveGalleryImageToIdb(item);
-              registerSeenKeys(metaItem);
-              allNewItems.push(metaItem);
-              batchAdded += 1;
+              const savedMeta = await saveGalleryImagesBatchToIdb(pendingScanItems);
+              for (const metaItem of savedMeta) {
+                registerSeenKeys(metaItem);
+                allNewItems.push(metaItem);
+                batchAdded += 1;
+              }
             } catch {
-              // Skip failed item so remaining batch items still persist
+              for (const item of pendingScanItems) {
+                try {
+                  const metaItem = await saveGalleryImageToIdb(item);
+                  registerSeenKeys(metaItem);
+                  allNewItems.push(metaItem);
+                  batchAdded += 1;
+                } catch {
+                  // Skip failed item so remaining batch items still persist
+                }
+              }
             }
           }
 
@@ -918,8 +955,11 @@ export async function syncUnifiedGalleryFromNative(
   return inFlightNativeSync;
 }
 
+let sharedGalleryDbPromise: Promise<IDBDatabase> | null = null;
+
 function openGalleryDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (sharedGalleryDbPromise) return sharedGalleryDbPromise;
+  const openPromise = new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -932,9 +972,39 @@ function openGalleryDb(): Promise<IDBDatabase> {
         metaStore.createIndex('createdAt', 'createdAt', { unique: false });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('IndexedDB gallery open failed'));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        if (sharedGalleryDbPromise === openPromise) {
+          sharedGalleryDbPromise = null;
+        }
+        try {
+          db.close();
+        } catch {
+          // Ignore close error
+        }
+      };
+      db.onclose = () => {
+        if (sharedGalleryDbPromise === openPromise) {
+          sharedGalleryDbPromise = null;
+        }
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      if (sharedGalleryDbPromise === openPromise) {
+        sharedGalleryDbPromise = null;
+      }
+      reject(req.error || new Error('IndexedDB gallery open failed'));
+    };
+    req.onblocked = () => {
+      if (sharedGalleryDbPromise === openPromise) {
+        sharedGalleryDbPromise = null;
+      }
+    };
   });
+  sharedGalleryDbPromise = openPromise;
+  return openPromise;
 }
 
 function isLightweightMediaUrl(url?: string): boolean {
@@ -1046,7 +1116,6 @@ async function ensureGalleryMetaMigrated(): Promise<void> {
       } catch {
         // Retry on next call
       } finally {
-        db?.close();
         metaMigrationPromise = null;
       }
     })();
@@ -1057,10 +1126,8 @@ async function ensureGalleryMetaMigrated(): Promise<void> {
 /** Load a single full-resolution record (original Base64 / URL) on demand. */
 export async function loadFullGalleryImageById(id: string): Promise<GeneratedImageItem | null> {
   if (typeof indexedDB === 'undefined' || !id) return null;
-  let db: IDBDatabase | null = null;
   try {
-    db = await openGalleryDb();
-    const d = db;
+    const d = await openGalleryDb();
     return await new Promise<GeneratedImageItem | null>((resolve) => {
       const req = d.transaction(STORE_IMAGES, 'readonly').objectStore(STORE_IMAGES).get(id);
       req.onsuccess = () => resolve((req.result as GeneratedImageItem | undefined) || null);
@@ -1068,8 +1135,6 @@ export async function loadFullGalleryImageById(id: string): Promise<GeneratedIma
     });
   } catch {
     return null;
-  } finally {
-    db?.close();
   }
 }
 
@@ -1082,11 +1147,10 @@ export async function resolveFullGalleryItem(item: GeneratedImageItem): Promise<
 
 export async function deleteGalleryImagesFromIdbOnly(ids: string[]): Promise<void> {
   if (typeof indexedDB === 'undefined' || !ids || ids.length === 0) return;
-  let db: IDBDatabase | null = null;
   try {
-    db = await openGalleryDb();
+    const db = await openGalleryDb();
     await new Promise<void>((resolve) => {
-      const tx = db!.transaction([STORE_IMAGES, STORE_META], 'readwrite');
+      const tx = db.transaction([STORE_IMAGES, STORE_META], 'readwrite');
       const store = tx.objectStore(STORE_IMAGES);
       const metaStore = tx.objectStore(STORE_META);
       for (const id of ids) {
@@ -1101,19 +1165,16 @@ export async function deleteGalleryImagesFromIdbOnly(ids: string[]): Promise<voi
     });
   } catch {
     // Ignore IDB prune error
-  } finally {
-    db?.close();
   }
 }
 
 async function readAllRawGalleryImagesFromIdb(): Promise<GeneratedImageItem[]> {
   if (typeof indexedDB === 'undefined') return [];
   await ensureGalleryMetaMigrated();
-  let db: IDBDatabase | null = null;
   try {
-    db = await openGalleryDb();
+    const db = await openGalleryDb();
     return await new Promise<GeneratedImageItem[]>((resolve) => {
-      const tx = db!.transaction(STORE_META, 'readonly');
+      const tx = db.transaction(STORE_META, 'readonly');
       const req = tx.objectStore(STORE_META).getAll();
       req.onsuccess = () => {
         const rawList = Array.isArray(req.result)
@@ -1127,8 +1188,6 @@ async function readAllRawGalleryImagesFromIdb(): Promise<GeneratedImageItem[]> {
     });
   } catch {
     return [];
-  } finally {
-    db?.close();
   }
 }
 
@@ -1248,8 +1307,6 @@ export async function loadRecentGalleryImagesFromIdb(
     }
   } catch {
     // Fallback to full load below
-  } finally {
-    db?.close();
   }
   const full = await loadGalleryImagesFromIdb();
   return full.slice(safeOffset, safeOffset + safeLimit);
@@ -1325,34 +1382,97 @@ export async function saveGalleryImageToIdb(
   } else if (isGalleryItemTombstoned(target)) {
     return item;
   }
-  let db: IDBDatabase | null = null;
-  try {
-    const meta = await toGalleryMetaRecord(item);
-    const fullRecord: GeneratedImageItem = meta.hasFullDataUrl
-      ? { ...item, thumbnailDataUrl: meta.thumbnailDataUrl, dataUrlFingerprint: meta.dataUrlFingerprint }
-      : item;
-    db = await openGalleryDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db!.transaction([STORE_IMAGES, STORE_META], 'readwrite');
-      tx.objectStore(STORE_IMAGES).put(fullRecord);
-      tx.objectStore(STORE_META).put(meta);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error || new Error('갤러리 저장 트랜잭션에 실패했습니다.'));
-      tx.onabort = () => reject(tx.error || new Error('갤러리 저장 트랜잭션이 중단되었습니다.'));
-    });
-    return meta;
-  } finally {
-    db?.close();
+  const meta = await toGalleryMetaRecord(item);
+  const fullRecord: GeneratedImageItem = meta.hasFullDataUrl
+    ? { ...item, thumbnailDataUrl: meta.thumbnailDataUrl, dataUrlFingerprint: meta.dataUrlFingerprint }
+    : item;
+  const db = await openGalleryDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction([STORE_IMAGES, STORE_META], 'readwrite');
+    tx.objectStore(STORE_IMAGES).put(fullRecord);
+    tx.objectStore(STORE_META).put(meta);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('갤러리 저장 트랜잭션에 실패했습니다.'));
+    tx.onabort = () => reject(tx.error || new Error('갤러리 저장 트랜잭션이 중단되었습니다.'));
+  });
+  return meta;
+}
+
+/**
+ * Persists multiple gallery items in a single IndexedDB readwrite transaction
+ * after preparing compact thumbnails in bounded parallel batches.
+ */
+export async function saveGalleryImagesBatchToIdb(
+  items: GeneratedImageItem[],
+  opts?: { force?: boolean; concurrency?: number },
+): Promise<GeneratedImageItem[]> {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  if (typeof indexedDB === 'undefined') return items;
+
+  const eligible: GeneratedImageItem[] = [];
+  for (const item of items) {
+    if (!item || !item.id || isExcludedGameGalleryItem(item)) continue;
+    const target = toTombstoneTarget(item);
+    if (opts?.force) {
+      clearGalleryTombstone(target);
+    } else if (isGalleryItemTombstoned(target)) {
+      continue;
+    }
+    eligible.push(item);
   }
+  if (eligible.length === 0) return [];
+
+  const concurrency = Math.max(1, Math.min(8, Math.floor(opts?.concurrency ?? 4)));
+  const prepared: Array<{ fullRecord: GeneratedImageItem; meta: GeneratedImageItem }> = new Array(
+    eligible.length,
+  );
+  let cursor = 0;
+
+  async function worker(): Promise<void> {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= eligible.length) return;
+      const item = eligible[idx];
+      const meta = await toGalleryMetaRecord(item);
+      const fullRecord: GeneratedImageItem = meta.hasFullDataUrl
+        ? { ...item, thumbnailDataUrl: meta.thumbnailDataUrl, dataUrlFingerprint: meta.dataUrlFingerprint }
+        : item;
+      prepared[idx] = { fullRecord, meta };
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, eligible.length) }, () => worker()),
+  );
+
+  const livePrepared = opts?.force
+    ? prepared
+    : prepared.filter((entry) => !isGalleryItemTombstoned(toTombstoneTarget(entry.fullRecord)));
+  if (livePrepared.length === 0) return [];
+
+  const db = await openGalleryDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction([STORE_IMAGES, STORE_META], 'readwrite');
+    const imagesStore = tx.objectStore(STORE_IMAGES);
+    const metaStore = tx.objectStore(STORE_META);
+    for (const entry of livePrepared) {
+      imagesStore.put(entry.fullRecord);
+      metaStore.put(entry.meta);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('갤러리 일괄 저장 트랜잭션에 실패했습니다.'));
+    tx.onabort = () => reject(tx.error || new Error('갤러리 일괄 저장 트랜잭션이 중단되었습니다.'));
+  });
+  return livePrepared.map((entry) => entry.meta);
 }
 
 export async function deleteGalleryImageFromIdb(id: string): Promise<void> {
   if (typeof indexedDB === 'undefined') return;
-  let db: IDBDatabase | null = null;
   try {
-    db = await openGalleryDb();
+    const db = await openGalleryDb();
     await new Promise<void>((resolve) => {
-      const tx = db!.transaction([STORE_IMAGES, STORE_META], 'readwrite');
+      const tx = db.transaction([STORE_IMAGES, STORE_META], 'readwrite');
       tx.objectStore(STORE_IMAGES).delete(id);
       tx.objectStore(STORE_META).delete(id);
       tx.oncomplete = () => resolve();
@@ -1361,18 +1481,15 @@ export async function deleteGalleryImageFromIdb(id: string): Promise<void> {
     });
   } catch {
     // Ignore
-  } finally {
-    db?.close();
   }
 }
 
 export async function clearGalleryImagesInIdb(): Promise<void> {
   if (typeof indexedDB === 'undefined') return;
-  let db: IDBDatabase | null = null;
   try {
-    db = await openGalleryDb();
+    const db = await openGalleryDb();
     await new Promise<void>((resolve) => {
-      const tx = db!.transaction([STORE_IMAGES, STORE_META], 'readwrite');
+      const tx = db.transaction([STORE_IMAGES, STORE_META], 'readwrite');
       tx.objectStore(STORE_IMAGES).clear();
       tx.objectStore(STORE_META).clear();
       tx.oncomplete = () => resolve();
@@ -1381,8 +1498,6 @@ export async function clearGalleryImagesInIdb(): Promise<void> {
     });
   } catch {
     // Ignore
-  } finally {
-    db?.close();
   }
 }
 
@@ -1444,11 +1559,10 @@ export async function deleteGalleryItemsCompletely(
 
   // 2. Delete all target records from IndexedDB
   if (typeof indexedDB !== 'undefined') {
-    let db: IDBDatabase | null = null;
     try {
-      db = await openGalleryDb();
+      const db = await openGalleryDb();
       await new Promise<void>((resolve) => {
-        const tx = db!.transaction([STORE_IMAGES, STORE_META], 'readwrite');
+        const tx = db.transaction([STORE_IMAGES, STORE_META], 'readwrite');
         const store = tx.objectStore(STORE_IMAGES);
         const metaStore = tx.objectStore(STORE_META);
         for (const item of expandedTargets) {
@@ -1463,8 +1577,6 @@ export async function deleteGalleryItemsCompletely(
       });
     } catch {
       // Ignore IDB delete error
-    } finally {
-      db?.close();
     }
   }
 

@@ -6,7 +6,8 @@ import type {
   VisionReversePromptResult,
 } from './types/studio';
 import { sendVisionLlmPrompt } from './localBackends';
-import { isNativeAndroidApp } from './nativeBridge';
+import { imageHubNativeBridge } from './adapters';
+const { isNativeAndroidApp } = imageHubNativeBridge;
 import {
   getActiveAiCoreRuntimeInfo,
   resolveMmprojPathForModel,

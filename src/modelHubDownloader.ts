@@ -15,13 +15,13 @@ import {
   type HubDownloadItem,
   type HubTargetRole,
 } from './modelHubAndComfy';
-import {
-  isNativeAndroidApp,
-  KoraOnDevice,
-  type NativeDownloadStatus,
-  type SdVaultCategory,
-  type SdVaultFileEntry,
+import { imageHubNativeBridge } from './adapters';
+import type {
+  NativeDownloadStatus,
+  SdVaultCategory,
+  SdVaultFileEntry,
 } from './nativeBridge';
+const { isNativeAndroidApp, KoraOnDevice } = imageHubNativeBridge;
 import { isImageDiffusionGgufFile, isMmprojModelFile } from './onDeviceLifecycle';
 import {
   autoPairFamilyEncodersAndVae,
