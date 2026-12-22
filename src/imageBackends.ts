@@ -3956,9 +3956,16 @@ async function generateViaNativeSdCpp(options: {
   let teStartWallMs = 0;
   const OPENCL_KERNEL_LOAD_TIMEOUT_MS = 75_000;
   const PREPARE_STALL_TIMEOUT_MS = 180_000;
-  const effectivePrepStallMs = /hexagon|htp/i.test(initialBackendLabel || '')
-    ? 90_000
-    : PREPARE_STALL_TIMEOUT_MS;
+  const isHexagonBackend = /hexagon|htp/i.test(initialBackendLabel || '');
+  const activeLoraCount = activeLoras.length;
+  const pixelArea = Math.max(
+    1,
+    Math.round(settings.imgWidth || 1024) * Math.round(settings.imgHeight || 1024)
+  );
+  const isHeavySdWorkload = activeLoraCount >= 2 || pixelArea > 1_048_576;
+  const effectivePrepStallMs = isHexagonBackend
+    ? (isHeavySdWorkload ? 360_000 : 240_000)
+    : (isHeavySdWorkload ? 240_000 : PREPARE_STALL_TIMEOUT_MS);
   let samplingStartWallMs = 0;
   let lastSamplingStepWallMs = 0;
   let postSamplingStartWallMs = 0;
@@ -4086,7 +4093,13 @@ async function generateViaNativeSdCpp(options: {
         const err = jobOutcome.err;
         if (err instanceof Error && err.name === 'AbortError') throw err;
         consecutiveHttpErrors += 1;
-        if (consecutiveHttpErrors >= 4) {
+        const isPageHidden =
+          typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        const nativeServerAlive = isNativeLoopback && Boolean(nativeStatus?.running);
+        const maxConsecutiveHttpErrors = isNativeLoopback
+          ? (isPageHidden ? 40 : nativeServerAlive ? 20 : 12)
+          : 8;
+        if (consecutiveHttpErrors >= maxConsecutiveHttpErrors) {
           const baseErrMsg = err instanceof Error ? err.message : String(err);
           if (isNativeLoopback) {
             const exitSuffix =
@@ -4099,7 +4112,10 @@ async function generateViaNativeSdCpp(options: {
           }
           throw err instanceof Error ? err : new Error(String(err));
         }
-        await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+        const retryDelayMs = isPageHidden
+          ? Math.min(2000, POLL_INTERVAL_MS * Math.min(4, consecutiveHttpErrors))
+          : Math.min(1200, POLL_INTERVAL_MS * Math.min(3, consecutiveHttpErrors));
+        await new Promise((r) => setTimeout(r, retryDelayMs));
         continue;
       }
       consecutiveHttpErrors = 0;
@@ -4927,13 +4943,11 @@ async function generateViaLanaLocalSd(
       }
       const st = await KoraOnDevice.getSdServerStatus().catch(() => null);
       const userBackend = (selectedModel?.backend || 'default').toLowerCase();
-      const effFirstBackend = st?.backend || lastAttemptBackendLabel || '';
-      const wasHexagonRun = /hexagon|htp/i.test(effFirstBackend);
       if (
         userBackend !== 'cpu' &&
         userBackend !== 'vulkan' &&
         userBackend !== 'opencl' &&
-        (isHexagonRuntimeError(firstMsg, st?.logTail) || wasHexagonRun)
+        isHexagonRuntimeError(firstMsg, st?.logTail)
       ) {
         const hexErrBrief = firstMsg.split('\n')[0].slice(0, 120);
         params.onProgress?.({
