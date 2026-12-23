@@ -420,7 +420,7 @@ export const CUSTOM_IMAGE_API_TEMPLATES: Array<{
   sampleModel: string;
 }> = [
   {
-    label: 'OpenAI 공식',
+    label: 'OpenAI',
     url: 'https://api.openai.com/v1/images/generations',
     protocol: 'openai_images',
     sampleModel: 'gpt-image-2.6-sunburst',
