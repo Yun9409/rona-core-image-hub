@@ -1,6 +1,6 @@
 {
   "name": "@rona/core-image-hub",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "description": "Image generation backends, Model Hub downloader, ComfyUI workflow controls, gallery IDB, and vision analyzer for RONA-AI",
   "type": "module",
   "main": "./dist/index.js",

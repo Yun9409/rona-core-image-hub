@@ -233,6 +233,14 @@ export function resolveEffectiveHubItemTarget(item: HubDownloadItem): {
 
   if (item.source === 'civitai') {
     const t = (item.civitaiType || '').toLowerCase();
+    if (t === 'upscaler' || item.category === 'upscaler') {
+      return {
+        targetRole: 'sd_upscaler',
+        targetVault: 'sd_vault',
+        sdCategory: 'upscalers',
+        subdir: 'upscalers',
+      };
+    }
     if (t === 'lora' || t === 'locon' || t === 'dora' || item.category === 'lora') {
       return {
         targetRole: 'sd_lora',
@@ -375,6 +383,10 @@ function recoverItemFromNativeStatus(st: NativeDownloadStatus): HubDownloadItem 
       targetRole = 'sd_encoder';
       sdCategory = 'encoders';
       category = 'encoder';
+    } else if (lowerPath.includes('/upscalers/')) {
+      targetRole = 'sd_upscaler';
+      sdCategory = 'upscalers';
+      category = 'upscaler';
     } else if (isDitModelCandidate({ name: fileName, diffusionModelPath: targetPath })) {
       targetRole = 'sd_dit';
     }
@@ -663,6 +675,25 @@ async function registerCompletedDownloadToStores(
         filePath,
         badge: 'LoRA',
         loraId,
+        createdAt: Date.now(),
+      };
+    }
+
+    if (target.targetRole === 'sd_upscaler') {
+      const displayName =
+        item.name && item.name !== item.fileName
+          ? item.name
+          : stripModelFileExtension(fileName);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('kora:sd-vault-updated'));
+      }
+      return {
+        id: `reg-${Date.now()}`,
+        role: 'sd_upscaler',
+        displayName,
+        fileName,
+        filePath,
+        badge: '업스케일러',
         createdAt: Date.now(),
       };
     }

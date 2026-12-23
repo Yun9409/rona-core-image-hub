@@ -58,14 +58,15 @@ export type HubTargetRole =
   | 'sd_dit'
   | 'sd_lora'
   | 'sd_vae'
-  | 'sd_encoder';
+  | 'sd_encoder'
+  | 'sd_upscaler';
 
 export interface HubDownloadItem {
   id: string;
   name: string;
   subtitle: string;
   source: 'huggingface' | 'civitai';
-  category: 'llm' | 'encoder' | 'image' | 'lora' | 'vae';
+  category: 'llm' | 'encoder' | 'image' | 'lora' | 'vae' | 'upscaler';
   subdir: string;
   fileName: string;
   downloadUrl: string;
@@ -77,7 +78,7 @@ export interface HubDownloadItem {
   repoId?: string;
   targetRole?: HubTargetRole;
   targetVault?: 'sd_vault' | 'llm_vault' | 'kora_models';
-  sdCategory?: 'checkpoints' | 'loras' | 'vae' | 'encoders';
+  sdCategory?: 'checkpoints' | 'loras' | 'vae' | 'encoders' | 'upscalers';
   civitaiModelId?: number;
   civitaiVersionId?: number;
   civitaiType?: string;
@@ -99,6 +100,7 @@ export type HuggingFaceSearchFilter =
   | 'lora'
   | 'vae'
   | 'encoder'
+  | 'upscaler'
   | 'onnx_tflite';
 export type HuggingFaceSortOption = 'downloads' | 'likes' | 'lastModified';
 export type CivitaiModelTypeFilter =
@@ -205,10 +207,72 @@ export const CIVITAI_PERIOD_OPTIONS: ReadonlyArray<{
   { value: 'Year', label: '올해' },
 ];
 
+export interface RecommendedUpscalerSpec {
+  id: string;
+  name: string;
+  fileName: string;
+  scale: 2 | 4;
+  summary: string;
+  sizeLabel: string;
+  sizeMB: number;
+  downloadUrl: string;
+  sourceUrl: string;
+}
+
+export const RECOMMENDED_UPSCALER_SPECS: ReadonlyArray<RecommendedUpscalerSpec> = [
+  {
+    id: 'realesrgan-x4plus',
+    name: 'RealESRGAN_x4plus',
+    fileName: 'RealESRGAN_x4plus.pth',
+    scale: 4,
+    summary: '실사·범용 4× 초해상도 업스케일러',
+    sizeLabel: '64 MB',
+    sizeMB: 64,
+    downloadUrl:
+      'https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth',
+    sourceUrl: 'https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.1.0',
+  },
+  {
+    id: 'realesrgan-x4plus-anime-6b',
+    name: 'RealESRGAN_x4plus_anime_6B',
+    fileName: 'RealESRGAN_x4plus_anime_6B.pth',
+    scale: 4,
+    summary: '일러스트·애니메이션 경량 4× 업스케일러',
+    sizeLabel: '17 MB',
+    sizeMB: 17,
+    downloadUrl:
+      'https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.2.4/RealESRGAN_x4plus_anime_6B.pth',
+    sourceUrl: 'https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.2.4',
+  },
+];
+
+export function buildRecommendedUpscalerDownloadItem(
+  spec: RecommendedUpscalerSpec
+): HubDownloadItem {
+  return {
+    id: `upscaler-${spec.id}`,
+    name: spec.name,
+    subtitle: spec.summary,
+    source: 'huggingface',
+    category: 'upscaler',
+    subdir: 'upscalers',
+    fileName: spec.fileName,
+    downloadUrl: spec.downloadUrl,
+    sizeLabel: spec.sizeLabel,
+    sizeMB: spec.sizeMB,
+    baseArch: 'ESRGAN',
+    runtimeTag: '업스케일러',
+    targetRole: 'sd_upscaler',
+    targetVault: 'sd_vault',
+    sdCategory: 'upscalers',
+    sourceUrl: spec.sourceUrl,
+  };
+}
+
 export interface ModelHubLaunchContext {
   tab: 'huggingface' | 'civitai' | 'manage';
-  mode?: 'all' | 'llm' | 'image' | 'video' | 'lora' | 'vae' | 'encoder' | 'draft';
-  manageCategory?: 'all' | 'llm' | 'mmproj' | 'image' | 'lora' | 'vae' | 'encoder';
+  mode?: 'all' | 'llm' | 'image' | 'video' | 'lora' | 'vae' | 'encoder' | 'upscaler' | 'draft';
+  manageCategory?: 'all' | 'llm' | 'mmproj' | 'image' | 'lora' | 'vae' | 'encoder' | 'upscaler';
   draftForMainModel?: string;
   hfFilter?: HuggingFaceSearchFilter;
   hfSort?: HuggingFaceSortOption;
@@ -231,7 +295,23 @@ const ALLOWED_HF_LAUNCH_FILTERS = new Set<HuggingFaceSearchFilter>([
   'lora',
   'vae',
   'encoder',
+  'upscaler',
   'onnx_tflite',
+]);
+
+const ALLOWED_CIVITAI_LAUNCH_TYPES = new Set<CivitaiModelTypeFilter>(
+  CIVITAI_MODEL_TYPE_OPTIONS.map((o) => o.value)
+);
+
+const ALLOWED_MANAGE_CATEGORIES = new Set<NonNullable<ModelHubLaunchContext['manageCategory']>>([
+  'all',
+  'llm',
+  'mmproj',
+  'image',
+  'lora',
+  'vae',
+  'encoder',
+  'upscaler',
 ]);
 
 export function parseModelHubLaunchParams(
@@ -248,6 +328,7 @@ export function parseModelHubLaunchParams(
     rawMode === 'lora' ||
     rawMode === 'vae' ||
     rawMode === 'encoder' ||
+    rawMode === 'upscaler' ||
     rawMode === 'draft'
       ? rawMode
       : 'image';
@@ -259,7 +340,23 @@ export function parseModelHubLaunchParams(
     : undefined;
   if (!hfFilter && mode === 'video') {
     hfFilter = 'video';
+  } else if (!hfFilter && mode === 'upscaler') {
+    hfFilter = 'upscaler';
   }
+  const rawCivitaiType = typeof params.civitaiType === 'string' ? params.civitaiType.trim() : '';
+  const civitaiType: CivitaiModelTypeFilter | undefined = ALLOWED_CIVITAI_LAUNCH_TYPES.has(
+    rawCivitaiType as CivitaiModelTypeFilter
+  )
+    ? (rawCivitaiType as CivitaiModelTypeFilter)
+    : mode === 'upscaler' && tab === 'civitai'
+      ? 'Upscaler'
+      : undefined;
+  const rawManageCat = typeof params.manageCategory === 'string' ? params.manageCategory.trim() : '';
+  const manageCategory = ALLOWED_MANAGE_CATEGORIES.has(
+    rawManageCat as NonNullable<ModelHubLaunchContext['manageCategory']>
+  )
+    ? (rawManageCat as NonNullable<ModelHubLaunchContext['manageCategory']>)
+    : undefined;
   const query = typeof params.query === 'string' ? params.query.trim() : undefined;
   const hfSort: HuggingFaceSortOption | undefined =
     params.hfSort === 'downloads' ||
@@ -271,8 +368,10 @@ export function parseModelHubLaunchParams(
   return {
     tab,
     mode,
+    ...(manageCategory ? { manageCategory } : {}),
     ...(hfFilter ? { hfFilter } : {}),
     ...(hfSort ? { hfSort } : {}),
+    ...(civitaiType ? { civitaiType } : {}),
     ...(query !== undefined ? { query } : {}),
   };
 }
@@ -825,7 +924,7 @@ export interface HuggingFaceRepoFile {
   downloadUrl: string;
   targetRole: HubTargetRole;
   targetVault: 'sd_vault' | 'llm_vault' | 'kora_models';
-  sdCategory?: 'checkpoints' | 'loras' | 'vae' | 'encoders';
+  sdCategory?: 'checkpoints' | 'loras' | 'vae' | 'encoders' | 'upscalers';
   roleBadge: string;
 }
 
@@ -973,13 +1072,28 @@ export function classifyHuggingFaceFile(
 ): {
   targetRole: HubTargetRole;
   targetVault: 'sd_vault' | 'llm_vault';
-  sdCategory?: 'checkpoints' | 'loras' | 'vae' | 'encoders';
+  sdCategory?: 'checkpoints' | 'loras' | 'vae' | 'encoders' | 'upscalers';
   roleBadge: string;
 } {
   const lowerPath = filePath.toLowerCase();
   const baseName = lowerPath.split('/').pop() || lowerPath;
   const lowerRepo = repoId.toLowerCase();
   const normTags = repoTags.map((t) => t.toLowerCase());
+
+  if (
+    activeFilter === 'upscaler' ||
+    (/\.(pth|safetensors|gguf)$/i.test(baseName) &&
+      /(esrgan|realesrgan|upscal|ultrasharp|remacri|swinir|nomos8k|4x[_-]|2x[_-]|x4plus|x2plus)/i.test(
+        `${lowerRepo} ${lowerPath}`
+      ))
+  ) {
+    return {
+      targetRole: 'sd_upscaler',
+      targetVault: 'sd_vault',
+      sdCategory: 'upscalers',
+      roleBadge: '업스케일러',
+    };
+  }
 
   if (/\.(litertlm|task)$/i.test(baseName)) {
     return {
@@ -1159,6 +1273,12 @@ export async function searchHuggingFaceModelsPage(options: {
         ? rawQuery
         : `${rawQuery} text encoder`
       : 'flux text encoder';
+  } else if (filter === 'upscaler') {
+    effectiveQuery = rawQuery
+      ? /esrgan|upscal|swinir|ultrasharp|4x|2x/i.test(rawQuery)
+        ? rawQuery
+        : `${rawQuery} esrgan`
+      : 'RealESRGAN';
   } else if (filter === 'onnx_tflite') {
     effectiveQuery = rawQuery
       ? /onnx|tflite/i.test(rawQuery)
@@ -1388,12 +1508,14 @@ export async function fetchHuggingFaceRepoFiles(
         if (!(/\.(safetensors|sft|gguf|ckpt)$/i.test(lower) || base === 'tokenizer.json')) {
           return false;
         }
+      } else if (effectiveFilter === 'upscaler') {
+        if (!/\.(pth|safetensors|gguf)$/i.test(lower)) return false;
       } else if (effectiveFilter === 'onnx_tflite') {
         if (!/\.(onnx|tflite)$/i.test(lower)) return false;
       } else {
         if (
           !(
-            /\.(gguf|litertlm|task|safetensors|sft|ckpt|onnx|tflite)$/i.test(lower) ||
+            /\.(gguf|litertlm|task|safetensors|sft|ckpt|pth|onnx|tflite)$/i.test(lower) ||
             base === 'tokenizer.json'
           )
         ) {
@@ -1798,11 +1920,19 @@ function classifyCivitaiTarget(
   fileType?: string
 ): {
   targetRole: HubTargetRole;
-  sdCategory: 'checkpoints' | 'loras' | 'vae' | 'encoders';
+  sdCategory: 'checkpoints' | 'loras' | 'vae' | 'encoders' | 'upscalers';
   category: HubDownloadItem['category'];
   roleBadge: string;
 } {
   const normType = (fileType === 'VAE' ? 'VAE' : civitaiType || '').trim().toLowerCase();
+  if (normType === 'upscaler') {
+    return {
+      targetRole: 'sd_upscaler',
+      sdCategory: 'upscalers',
+      category: 'upscaler',
+      roleBadge: '업스케일러',
+    };
+  }
   if (normType === 'lora' || normType === 'locon' || normType === 'dora') {
     return {
       targetRole: 'sd_lora',

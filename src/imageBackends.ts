@@ -10,6 +10,7 @@ import type {
   ImageBackendMode,
   LocalModel,
   PromptRefineEngineMode,
+  SdStudioSettings,
 } from './types/studio';
 import {
   autoPairFamilyEncodersAndVae,
@@ -1285,12 +1286,24 @@ async function generateViaSdApi(
       : backendTag === 'sd'
         ? selectedSdConfig?.name || settings.sdModelName.trim() || '원격 SD API'
         : settings.forgeModelName.trim() || 'SD WebUI / Forge (현재 모델)';
-  return {
+  const baseResult: GenerateImageResult = {
     dataUrl: ensureDataUrl(firstImg, mime),
     seed: actualSeed,
     model: resolvedSdModel,
     backend: backendTag,
   };
+  const remoteStudio = resolveSdStudioSettings(settings.sdStudio);
+  if (backendTag !== 'sd' && remoteStudio.autoUpscale && !params.signal?.aborted) {
+    return applyRemoteSdApiAutoUpscale({
+      result: baseResult,
+      rootBase: rootUrl,
+      token,
+      extraHeaders,
+      sdStudio: remoteStudio,
+      params,
+    });
+  }
+  return baseResult;
 }
 
 /**
@@ -4741,6 +4754,370 @@ async function generateViaNativeSdCpp(options: {
   }
 }
 
+interface SdCppUpscalerEntry {
+  name: string;
+  path?: string;
+  displayPath?: string;
+  scale?: number;
+}
+
+function inferUpscalerNativeScale(nameOrPath: string): 2 | 4 {
+  const clean = String(nameOrPath || '').toLowerCase();
+  if (/(?:^|[^a-z0-9])(2x|x2)(?:$|[^a-z0-9])/.test(clean) && !/(4x|x4)/.test(clean)) {
+    return 2;
+  }
+  return 4;
+}
+
+function normalizeUpscalerKey(raw: string): string {
+  const base = String(raw || '')
+    .trim()
+    .split(/[\\/]/)
+    .pop() || '';
+  return base.replace(/\.(pth|safetensors|gguf|pt|bin)$/i, '').trim().toLowerCase();
+}
+
+function extractSdCppUpscalers(caps: Record<string, unknown> | null): SdCppUpscalerEntry[] {
+  if (!caps || !Array.isArray(caps.upscalers)) return [];
+  const out: SdCppUpscalerEntry[] = [];
+  for (const raw of caps.upscalers as unknown[]) {
+    if (typeof raw === 'string' && raw.trim()) {
+      out.push({ name: raw.trim() });
+    } else if (raw && typeof raw === 'object') {
+      const obj = raw as {
+        name?: unknown;
+        path?: unknown;
+        display_path?: unknown;
+        upscale_factor?: unknown;
+        scale?: unknown;
+      };
+      const name =
+        (typeof obj.name === 'string' && obj.name.trim()) ||
+        (typeof obj.display_path === 'string' && obj.display_path.trim()) ||
+        (typeof obj.path === 'string' && obj.path.trim()) ||
+        '';
+      if (!name) continue;
+      const rawScale =
+        typeof obj.upscale_factor === 'number'
+          ? obj.upscale_factor
+          : typeof obj.scale === 'number'
+            ? obj.scale
+            : undefined;
+      out.push({
+        name,
+        path: typeof obj.path === 'string' ? obj.path.trim() : undefined,
+        displayPath: typeof obj.display_path === 'string' ? obj.display_path.trim() : undefined,
+        scale: rawScale && Number.isFinite(rawScale) && rawScale > 0 ? Math.round(rawScale) : undefined,
+      });
+    }
+  }
+  return out;
+}
+
+async function loadImageElementFromSource(src: string): Promise<HTMLImageElement | null> {
+  if (typeof Image === 'undefined' || !src) return null;
+  return new Promise<HTMLImageElement | null>((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
+
+async function resizeImageSourceHighQuality(
+  src: string,
+  targetWidth: number,
+  targetHeight: number
+): Promise<{ dataUrl: string; width: number; height: number } | null> {
+  if (typeof document === 'undefined') return null;
+  const img = await loadImageElementFromSource(src);
+  if (!img) return null;
+  const outW = Math.max(1, Math.round(targetWidth));
+  const outH = Math.max(1, Math.round(targetHeight));
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, outW, outH);
+  try {
+    const dataUrl = canvas.toDataURL('image/png');
+    if (dataUrl && dataUrl.startsWith('data:image/')) {
+      return { dataUrl, width: outW, height: outH };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function getImageDimensionsFromSource(
+  src: string,
+  fallbackW?: number,
+  fallbackH?: number
+): Promise<{ width: number; height: number } | null> {
+  const img = await loadImageElementFromSource(src);
+  if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+    return { width: img.naturalWidth, height: img.naturalHeight };
+  }
+  if (fallbackW && fallbackW > 0 && fallbackH && fallbackH > 0) {
+    return { width: Math.round(fallbackW), height: Math.round(fallbackH) };
+  }
+  return null;
+}
+
+function appendUpscaleNoteToTiming(
+  timingSummary: string | undefined,
+  note: string
+): string {
+  return timingSummary ? `${timingSummary} · ${note}` : note;
+}
+
+async function applyRemoteSdApiAutoUpscale(options: {
+  result: GenerateImageResult;
+  rootBase: string;
+  token?: string;
+  extraHeaders?: Record<string, string>;
+  sdStudio: SdStudioSettings;
+  params: GenerateImageParams;
+}): Promise<GenerateImageResult> {
+  const { result, rootBase, token, extraHeaders, sdStudio, params } = options;
+  const targetScale: 2 | 4 = sdStudio.autoUpscaleScale === 4 ? 4 : 2;
+  const selectedUpscaler =
+    sdStudio.hiresFix?.upscalerModel?.trim() ||
+    (sdStudio.hiresFix?.upscaler && sdStudio.hiresFix.upscaler !== 'default'
+      ? sdStudio.hiresFix.upscaler
+      : 'R-ESRGAN 4x+');
+  try {
+    params.onProgress?.({
+      phase: `자동 업스케일 (×${targetScale}) 처리 중...`,
+      percent: 96,
+    });
+    const upscaleImageB64 = await resolveImageSourceToBase64(result.dataUrl);
+    const upscaleRes = await resolveRemoteOrJsonCall({
+      targetUrl: `${rootBase}/sdapi/v1/extra-single-image`,
+      method: 'POST',
+      token,
+      extraHeaders,
+      payload: {
+        image: upscaleImageB64,
+        upscaling_resize: targetScale,
+        upscaler_1: selectedUpscaler,
+      },
+      timeoutMs: 120000,
+      signal: params.signal,
+    });
+    const upData = upscaleRes.data as { image?: string } | undefined;
+    if (typeof upData?.image === 'string' && upData.image.trim().length > 64) {
+      const upMime = detectImageMimeFromBase64(upData.image);
+      const upDataUrl = ensureDataUrl(upData.image, upMime);
+      const dims = await getImageDimensionsFromSource(upDataUrl);
+      return {
+        ...result,
+        dataUrl: upDataUrl,
+        nativePath: undefined,
+        thumbnailDataUrl: undefined,
+        fileSize: undefined,
+        mimeType: upMime,
+        ...(dims ? { width: dims.width, height: dims.height } : {}),
+        timingSummary: appendUpscaleNoteToTiming(
+          result.timingSummary,
+          `업스케일 ×${targetScale} (${selectedUpscaler})`
+        ),
+      };
+    }
+  } catch {
+    // Keep original generated image when remote endpoint does not support extra-single-image
+  }
+  return result;
+}
+
+async function applyLocalSdCppAutoUpscale(options: {
+  result: GenerateImageResult;
+  rootBase: string;
+  token?: string;
+  caps: Record<string, unknown> | null;
+  sdStudio: SdStudioSettings;
+  settings: EngineSettings;
+  params: GenerateImageParams;
+}): Promise<GenerateImageResult> {
+  const { result, rootBase, token, sdStudio, settings, params } = options;
+  const targetScale: 2 | 4 = sdStudio.autoUpscaleScale === 4 ? 4 : 2;
+  params.onProgress?.({
+    phase: `자동 업스케일 (×${targetScale}) 처리 중...`,
+    percent: 95,
+  });
+
+  const origDims = await getImageDimensionsFromSource(
+    result.dataUrl,
+    result.width || settings.imgWidth,
+    result.height || settings.imgHeight
+  );
+  const origW = origDims?.width || Math.max(64, Math.round(settings.imgWidth || 512));
+  const origH = origDims?.height || Math.max(64, Math.round(settings.imgHeight || 512));
+  const targetW = origW * targetScale;
+  const targetH = origH * targetScale;
+
+  let availableUpscalers = extractSdCppUpscalers(options.caps);
+  if (availableUpscalers.length === 0) {
+    const freshCaps = await fetchSdCppCapabilities(rootBase, token).catch(() => null);
+    availableUpscalers = extractSdCppUpscalers(freshCaps);
+  }
+
+  const configuredRaw = (sdStudio.hiresFix?.upscalerModel || '').trim();
+  const configuredValid =
+    configuredRaw && configuredRaw.toLowerCase() !== 'default' ? configuredRaw : '';
+
+  let matchedUpscaler: SdCppUpscalerEntry | null = null;
+  if (availableUpscalers.length > 0) {
+    if (configuredValid) {
+      const wantKey = normalizeUpscalerKey(configuredValid);
+      matchedUpscaler =
+        availableUpscalers.find((u) => {
+          const candidates = [u.name, u.displayPath || '', u.path || ''];
+          return candidates.some(
+            (c) =>
+              c.toLowerCase() === configuredValid.toLowerCase() ||
+              (wantKey && normalizeUpscalerKey(c) === wantKey)
+          );
+        }) || availableUpscalers[0];
+    } else {
+      matchedUpscaler = availableUpscalers[0];
+    }
+  }
+
+  // 경로 A: ESRGAN 모델 보유 시 POST /sdcpp/v1/upscale 호출
+  if (matchedUpscaler && !params.signal?.aborted) {
+    try {
+      const upscaleImageB64 = await resolveImageSourceToBase64(result.dataUrl);
+      const modelScale =
+        matchedUpscaler.scale === 2 || matchedUpscaler.scale === 4
+          ? matchedUpscaler.scale
+          : inferUpscalerNativeScale(matchedUpscaler.name);
+      const repeats = modelScale === 2 && targetScale === 4 ? 2 : 1;
+      const tileSize =
+        typeof sdStudio.hiresFix?.tileSize === 'number' &&
+        Number.isFinite(sdStudio.hiresFix.tileSize) &&
+        sdStudio.hiresFix.tileSize >= 32
+          ? Math.round(sdStudio.hiresFix.tileSize)
+          : 128;
+
+      const upscaleRes = await resolveRemoteOrJsonCall({
+        targetUrl: `${rootBase}/sdcpp/v1/upscale`,
+        method: 'POST',
+        token,
+        payload: {
+          image: upscaleImageB64,
+          upscaler: configuredValid ? matchedUpscaler.name : '',
+          repeats,
+          tile_size: tileSize,
+          output_format: 'png',
+          output_compression: 100,
+        },
+        timeoutMs: 180000,
+        signal: params.signal,
+      });
+
+      const upData = upscaleRes.data as {
+        images?: Array<{ b64_json?: string }>;
+        data?: Array<{ b64_json?: string }>;
+        image?: string;
+      };
+      const outB64 =
+        upData?.images?.[0]?.b64_json ||
+        upData?.data?.[0]?.b64_json ||
+        (typeof upData?.image === 'string' ? upData.image : '');
+
+      if (typeof outB64 === 'string' && outB64.trim().length > 64) {
+        const upMime = detectImageMimeFromBase64(outB64);
+        let finalDataUrl = ensureDataUrl(outB64, upMime);
+        let finalW = targetW;
+        let finalH = targetH;
+        const outDims = await getImageDimensionsFromSource(finalDataUrl);
+        if (outDims) {
+          finalW = outDims.width;
+          finalH = outDims.height;
+          if (outDims.width > targetW || outDims.height > targetH) {
+            const downsampled = await resizeImageSourceHighQuality(
+              finalDataUrl,
+              targetW,
+              targetH
+            );
+            if (downsampled) {
+              finalDataUrl = downsampled.dataUrl;
+              finalW = downsampled.width;
+              finalH = downsampled.height;
+            }
+          }
+        }
+        const upscalerLabel = normalizeUpscalerKey(matchedUpscaler.name)
+          ? matchedUpscaler.name.replace(/\.(pth|safetensors|gguf)$/i, '')
+          : matchedUpscaler.name;
+        const note = `ESRGAN ×${targetScale} (${upscalerLabel})`;
+        params.onProgress?.({
+          phase: `자동 업스케일 완료 (×${targetScale} · ${upscalerLabel})`,
+          percent: 100,
+        });
+        return {
+          ...result,
+          dataUrl: finalDataUrl,
+          nativePath: undefined,
+          thumbnailDataUrl: undefined,
+          fileSize: undefined,
+          mimeType: 'image/png',
+          width: finalW,
+          height: finalH,
+          timingSummary: appendUpscaleNoteToTiming(result.timingSummary, note),
+        };
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw err;
+      }
+      // ESRGAN runtime failure -> safely fall through to high-quality resampling fallback (경로 B)
+    }
+  }
+
+  // 경로 B: 보관함에 ESRGAN 모델이 없을 때(또는 런타임 폴백) 고품질 리샘플링 업스케일
+  if (!params.signal?.aborted) {
+    try {
+      const resampled = await resizeImageSourceHighQuality(
+        result.dataUrl,
+        targetW,
+        targetH
+      );
+      if (resampled) {
+        const fallbackMsg = '기본 업스케일 적용됨 (ESRGAN 모델 설치 시 초해상도 활성화)';
+        params.onProgress?.({
+          phase: fallbackMsg,
+          percent: 100,
+        });
+        return {
+          ...result,
+          dataUrl: resampled.dataUrl,
+          nativePath: undefined,
+          thumbnailDataUrl: undefined,
+          fileSize: undefined,
+          mimeType: 'image/png',
+          width: resampled.width,
+          height: resampled.height,
+          timingSummary: appendUpscaleNoteToTiming(
+            result.timingSummary,
+            `기본 업스케일 ×${targetScale} (ESRGAN 미설치)`
+          ),
+        };
+      }
+    } catch {
+      // Keep original generated image safely
+    }
+  }
+
+  return result;
+}
+
 /**
  * 8. 로컬 이미지 (SD) (`http://127.0.0.1:8081` native `/sdcpp/v1/*` async API)
  * Supports custom API model configurations (`kind === 'api'`) with body template JSON overrides.
@@ -4895,37 +5272,24 @@ async function generateViaLanaLocalSd(
     }
 
     if (sdStudio.autoUpscale && !params.signal?.aborted) {
-      try {
-        params.onProgress?.({
-          phase: `자동 업스케일 (${sdStudio.autoUpscaleScale || 2}x) 처리 중...`,
-        });
-        const upscaleImageB64 = await resolveImageSourceToBase64(result.dataUrl);
-        const upscaleRes = await resolveRemoteOrJsonCall({
-          targetUrl: `${rootBase}/sdapi/v1/extra-single-image`,
-          method: 'POST',
+      if (caps) {
+        result = await applyLocalSdCppAutoUpscale({
+          result,
+          rootBase,
           token,
-          payload: {
-            image: upscaleImageB64,
-            upscaling_resize: sdStudio.autoUpscaleScale || 2,
-            upscaler_1:
-              sdStudio.hiresFix?.upscalerModel?.trim() ||
-              (sdStudio.hiresFix?.upscaler && sdStudio.hiresFix.upscaler !== 'default'
-                ? sdStudio.hiresFix.upscaler
-                : 'R-ESRGAN 4x+'),
-          },
-          timeoutMs: 120000,
-          signal: params.signal,
+          caps,
+          sdStudio,
+          settings,
+          params,
         });
-        const upData = upscaleRes.data as { image?: string } | undefined;
-        if (typeof upData?.image === 'string' && upData.image.trim().length > 64) {
-          const upMime = detectImageMimeFromBase64(upData.image);
-          result = {
-            ...result,
-            dataUrl: ensureDataUrl(upData.image, upMime),
-          };
-        }
-      } catch {
-        // Keep original generated image when endpoint does not support extra-single-image
+      } else {
+        result = await applyRemoteSdApiAutoUpscale({
+          result,
+          rootBase,
+          token,
+          sdStudio,
+          params,
+        });
       }
     }
     return result;
