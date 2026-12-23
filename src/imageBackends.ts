@@ -3496,12 +3496,11 @@ function buildSdCppImgGenPayload(options: {
     payload.lora = [...resolvedLoras].sort((a, b) => a.path.localeCompare(b.path));
   }
 
-  // Smart low-overlap VAE tiling:
-  // - Untiled 1024x1024 AutoEncoderKL im2col requests ~6-9 GiB host workspace on unified-RAM mobile SoCs,
-  //   which triggers Residency::ensure_host_capacity idle eviction (dropping ConditioningCache/DiT) and retries
-  //   at default overlap=0.5 (3x3 = 9 tiles).
-  // - Decode <=768x768 (<=640x640 img2img) in 1 untiled pass when RAM is roomy; for >768x768 (e.g. 1024x1024),
-  //   split into 2x2 large tiles (544x544 at overlap=0.125 -> 64px seamless blend, 1.13x pixels vs 2.25x for 9 tiles).
+  // Adaptive RAM-aware VAE tiling:
+  // - In default/auto mode, decode <= 1024x1024 (1,048,576 px) in a single fast untiled pass whenever
+  //   free RAM is >= 4.0 GiB (or >= 2.5 GiB while the resident server is already loaded).
+  // - For > 1024x1024 or explicit "on", scale tile size by free RAM (>= 5.0 GiB -> 1024, >= 3.8 GiB -> 768,
+  //   overlap 0.125) and keep compact 544/512 tiles only on low-memory tiers.
   const vt = sdStudio.vaeTiling;
   const modelVaePref = selectedModel?.vaeTilingDefault;
   const effectiveVaeMode =
@@ -3515,14 +3514,17 @@ function buildSdCppImgGenPayload(options: {
   const isHexagonVae = Boolean(
     activeBackendLabel && /hexagon|htp/i.test(activeBackendLabel) && !/vae:cpu/i.test(activeBackendLabel)
   );
-  const roomyThresholdMb = serverReused ? 1536 : 3584;
-  const hasRoomyRam = availRamMb === undefined || availRamMb <= 0 || availRamMb >= roomyThresholdMb;
-  const kTileAbovePixels = !hasRoomyRam ? 512 * 512 : 768 * 768;
-  const autoTileAbovePixels = isHexagonVae
-    ? kTileAbovePixels
-    : !hasRoomyRam
+  const knownAvailRamMb = typeof availRamMb === 'number' && availRamMb > 0 ? availRamMb : 0;
+  const hasHighRam = knownAvailRamMb >= 5120 || (Boolean(serverReused) && knownAvailRamMb >= 3584);
+  const hasFourGiBRam = knownAvailRamMb >= 4096 || (Boolean(serverReused) && knownAvailRamMb >= 2560);
+  const hasMidRam = knownAvailRamMb >= 3891 || (Boolean(serverReused) && knownAvailRamMb >= 2048);
+  const hasBasicRoomyRam =
+    knownAvailRamMb === 0 || knownAvailRamMb >= 3072 || (Boolean(serverReused) && knownAvailRamMb >= 1536);
+  const autoTileAbovePixels = hasFourGiBRam
+    ? 1024 * 1024
+    : !hasBasicRoomyRam
       ? 512 * 512
-      : isImg2Img
+      : !isHexagonVae && isImg2Img
         ? 640 * 640
         : 768 * 768;
   const vaeTilingEnabled =
@@ -3543,39 +3545,35 @@ function buildSdCppImgGenPayload(options: {
   const hasCustomRelY =
     typeof vt.relSizeY === 'number' && Number.isFinite(vt.relSizeY) && vt.relSizeY > 0;
   const pickAxisTileSize = (axisPx: number): number => {
-    if (!hasRoomyRam) return 512;
-    if (axisPx <= 768) return Math.max(256, axisPx);
-    if (axisPx <= 1344) {
-      const twoTileAligned16 = Math.ceil((axisPx + 64) / 32) * 16;
-      return Math.max(512, Math.min(672, twoTileAligned16));
-    }
-    if (axisPx <= 1600) {
-      // 3-tile band (e.g. 1024x1536 -> 544x576 = 313,344 px/tile < 832x1216's 327,680 & 768x768's 589,824):
-      // eliminates the 32px stride cliff at 1536px (2x3 = 6 tiles with 96px seamless overlap instead of 2x4 = 8 tiles).
-      return 576;
-    }
-    return 544;
+    if (hasHighRam) return Math.max(256, Math.min(1024, axisPx));
+    if (hasMidRam) return Math.max(256, Math.min(768, axisPx));
+    if (hasBasicRoomyRam) return Math.max(256, Math.min(544, axisPx));
+    return 512;
   };
-  if (hasCustomTileX) {
-    vaeTilingParams.tile_size_w = Math.round(vt.tileSizeX!);
-  } else if (vaeTilingEnabled && !hasCustomRelX) {
-    vaeTilingParams.tile_size_w = pickAxisTileSize(width);
-  }
-  if (hasCustomTileY) {
-    vaeTilingParams.tile_size_h = Math.round(vt.tileSizeY!);
-  } else if (vaeTilingEnabled && !hasCustomRelY) {
-    vaeTilingParams.tile_size_h = pickAxisTileSize(height);
-  }
-  if (typeof vt.targetOverlap === 'number' && Number.isFinite(vt.targetOverlap) && vt.targetOverlap > 0) {
-    vaeTilingParams.target_overlap = vt.targetOverlap;
-  } else {
-    vaeTilingParams.target_overlap = isHexagonVae ? 0.25 : 0.125;
-  }
-  if (hasCustomRelX) {
-    vaeTilingParams.rel_size_w = vt.relSizeX;
-  }
-  if (hasCustomRelY) {
-    vaeTilingParams.rel_size_h = vt.relSizeY;
+  if (vaeTilingEnabled) {
+    if (hasCustomTileX) {
+      vaeTilingParams.tile_size_w = Math.round(vt.tileSizeX!);
+    } else if (!hasCustomRelX) {
+      vaeTilingParams.tile_size_w = pickAxisTileSize(width);
+    }
+    if (hasCustomTileY) {
+      vaeTilingParams.tile_size_h = Math.round(vt.tileSizeY!);
+    } else if (!hasCustomRelY) {
+      vaeTilingParams.tile_size_h = pickAxisTileSize(height);
+    }
+    if (typeof vt.targetOverlap === 'number' && Number.isFinite(vt.targetOverlap) && vt.targetOverlap > 0) {
+      vaeTilingParams.target_overlap = vt.targetOverlap;
+    } else if (hasMidRam) {
+      vaeTilingParams.target_overlap = 0.125;
+    } else {
+      vaeTilingParams.target_overlap = isHexagonVae ? 0.25 : 0.125;
+    }
+    if (hasCustomRelX) {
+      vaeTilingParams.rel_size_w = vt.relSizeX;
+    }
+    if (hasCustomRelY) {
+      vaeTilingParams.rel_size_h = vt.relSizeY;
+    }
   }
   payload.vae_tiling_params = vaeTilingParams;
 
