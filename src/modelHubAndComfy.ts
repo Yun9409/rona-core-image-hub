@@ -9,7 +9,9 @@ import {
   type GenerateImageResult,
 } from './imageBackends';
 import {
+  createHttpStatusError,
   extractRecommendedLoraStrengthFromText,
+  getErrorHttpStatus,
   normalizeLoraTriggerWords,
 } from './sdStudioHelpers';
 import {
@@ -693,7 +695,7 @@ async function fetchCoreHfApiJson(
       const res = await activeFetch(targetUrl, { method: 'GET', headers, signal: ctrl.signal });
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
-        throw new Error(`HTTP ${res.status}${errText ? `: ${errText.slice(0, 260)}` : ''}`);
+        throw createHttpStatusError(res.status, errText);
       }
       const data = await res.json();
       return { data, linkHeader: res.headers.get('link') };
@@ -719,7 +721,7 @@ async function fetchCoreHfApiJson(
       linkHeader?: string;
     };
     if (!proxyRes.ok) {
-      throw new Error(proxyJson.error || `HTTP ${proxyRes.status}`);
+      throw createHttpStatusError(proxyRes.status, proxyJson.error);
     }
     return {
       data: proxyJson.data,
@@ -1055,7 +1057,7 @@ export function isHuggingFaceNetworkErrorMessage(errOrMsg: unknown): boolean {
   if (/저장 공간이 부족|중간에 잘렸|텍스트 인코더 파일|GGUF|safetensors|취소/i.test(text)) {
     return false;
   }
-  return /timeout|timed out|시간 초과|failed to fetch|network|econnreset|econnrefused|enotfound|etimedout|socket|connect|eof|ssl|tls|unreachable|unknownhost|연결|네트워크/i.test(
+  return /timeout|timed out|시간\s*초과|시간이\s*초과|failed to fetch|network|econnreset|econnrefused|enotfound|etimedout|socket|connect|eof|ssl|tls|unreachable|unknownhost|연결|네트워크|응답하지 않습니다/i.test(
     text
   );
 }
@@ -1077,14 +1079,18 @@ export function appendHuggingFaceMirrorHint(
 }
 
 export function isGatedAccessErrorMessage(errOrMsg: unknown, httpStatus?: number): boolean {
-  if (httpStatus === 401 || httpStatus === 403) return true;
+  const effectiveStatus =
+    typeof httpStatus === 'number' ? httpStatus : getErrorHttpStatus(errOrMsg);
+  if (effectiveStatus === 401 || effectiveStatus === 403) return true;
   const text =
     errOrMsg instanceof Error
       ? errOrMsg.message
       : typeof errOrMsg === 'string'
         ? errOrMsg
         : '';
-  return /\b(401|403)\b|unauthorized|forbidden|gated|접근 토큰이 필요한/i.test(text);
+  return /\b(401|403)\b|unauthorized|forbidden|gated|접근 토큰이 필요한|인증이 필요합니다|접근 권한이 없습니다/i.test(
+    text
+  );
 }
 
 export function formatHubBytesLabel(sizeBytes: number): string {
@@ -1144,7 +1150,7 @@ export async function verifyHuggingFaceToken(
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (isGatedAccessErrorMessage(msg)) {
+    if (isGatedAccessErrorMessage(err)) {
       return {
         ok: false,
         status: 401,
@@ -1195,7 +1201,7 @@ export async function verifyCivitaiApiKey(
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (isGatedAccessErrorMessage(msg)) {
+    if (isGatedAccessErrorMessage(err)) {
       return {
         ok: false,
         status: 401,

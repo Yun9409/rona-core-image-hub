@@ -15,21 +15,29 @@ import type {
 import {
   autoPairFamilyEncodersAndVae,
   buildHubComponentCandidates,
+  computeAdaptiveDitFlowShift,
+  createHttpStatusError,
   detectSdModelFamily,
   getEffectiveActiveSdLoras,
+  getErrorHttpStatus,
   getMissingRequiredSdComponents,
   getSelectedSdModelConfig,
+  isFlowMatchingDitFamily,
   isQuantizedSdWeightType,
+  isQwenImage21TurboModel,
   isSdModelConvertibleToGguf,
   isSdVaultModelPath,
   normalizeModelMatchKey,
   normalizeSdStepCacheMode,
   normalizeSdTaeDecodeMode,
   normalizeSdWeightType,
+  parseCustomSigmasList,
+  QWEN_IMAGE_2_1_TURBO_CUSTOM_SIGMAS,
   resolveEffectiveSdSettingsForModel,
   resolveEffectiveSdStepCache,
   resolveSdStudioSettings,
   resolveSharedSdFilePath,
+  sanitizeSdCppPromptAttention,
   syncSdModelsRegistry,
 } from './sdStudioHelpers';
 import {
@@ -744,7 +752,7 @@ async function resolveImageSourceToBase64(src: string): Promise<string> {
     const fetcher = getNativeWebViewFetch() || fetch;
     const res = await fetcher(src);
     if (!res.ok) {
-      throw new Error(`이미지 소스를 불러오지 못했습니다 (HTTP ${res.status})`);
+      throw createHttpStatusError(res.status, undefined, '이미지 소스를 불러오지 못했습니다');
     }
     const buf = new Uint8Array(await res.arrayBuffer());
     return uint8ToBase64(buf);
@@ -883,9 +891,7 @@ export async function resolveRemoteOrJsonCall(options: {
             errText = '';
           }
         }
-        throw new Error(
-          `HTTP ${nativeRes.status}${errText ? `: ${errText.slice(0, 260)}` : ''}`
-        );
+        throw createHttpStatusError(nativeRes.status, errText);
       }
       let bytes: Uint8Array;
       if (typeof nativeRes.data === 'string') {
@@ -918,7 +924,7 @@ export async function resolveRemoteOrJsonCall(options: {
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      throw new Error(`HTTP ${res.status}${errText ? `: ${errText.slice(0, 260)}` : ''}`);
+      throw createHttpStatusError(res.status, errText);
     }
 
     const ct = res.headers.get('content-type') || '';
@@ -982,7 +988,7 @@ export async function resolveRemoteOrJsonCall(options: {
     error?: string;
   };
   if (!proxyRes.ok) {
-    throw new Error(proxyJson.error || `HTTP ${proxyRes.status}`);
+    throw createHttpStatusError(proxyRes.status, proxyJson.error);
   }
   if (proxyJson.isBinary && proxyJson.base64) {
     return {
@@ -1131,10 +1137,19 @@ async function generateViaSdApi(
       : params.prompt.trim();
   const effectiveLoras =
     backendTag === 'sd' ? getEffectiveActiveSdLoras(settings) : settings.activeLoras;
-  const promptWithLoras =
+  const rawPromptWithLoras =
     params.promptOnly && backendTag !== 'sd'
       ? basePrompt
       : appendActiveLorasToPrompt(basePrompt, effectiveLoras);
+  const promptWithLoras =
+    backendTag === 'sd' || backendTag === 'custom_api'
+      ? sanitizeSdCppPromptAttention(rawPromptWithLoras)
+      : rawPromptWithLoras;
+  const rawNegativePrompt = (params.negativePrompt ?? settings.imgNegativePrompt).trim();
+  const safeNegativePrompt =
+    backendTag === 'sd' || backendTag === 'custom_api'
+      ? sanitizeSdCppPromptAttention(rawNegativePrompt)
+      : rawNegativePrompt;
   const samplerName = mapSamplerForBackend(settings.imgSampler, backendTag);
   const schedulerName = mapSchedulerForBackend(settings.imgScheduler, backendTag);
 
@@ -1152,8 +1167,8 @@ async function generateViaSdApi(
       ? {
           prompt: promptWithLoras,
           ...((backendTag === 'forge' || settings.comfyPreserveWorkflowNegative === false) &&
-          (params.negativePrompt ?? settings.imgNegativePrompt).trim()
-            ? { negative_prompt: (params.negativePrompt ?? settings.imgNegativePrompt).trim() }
+          safeNegativePrompt
+            ? { negative_prompt: safeNegativePrompt }
             : {}),
           seed: usedSeed,
           batch_size: 1,
@@ -1163,7 +1178,7 @@ async function generateViaSdApi(
         }
       : {
           prompt: promptWithLoras,
-          negative_prompt: (params.negativePrompt ?? settings.imgNegativePrompt).trim(),
+          negative_prompt: safeNegativePrompt,
           width: Math.max(256, Math.round(settings.imgWidth / 8) * 8),
           height: Math.max(256, Math.round(settings.imgHeight / 8) * 8),
           steps: Math.max(1, settings.imgSteps),
@@ -1308,8 +1323,15 @@ async function generateViaSdApi(
               });
             })
             .catch((pollErr) => {
+              const errStatus = getErrorHttpStatus(pollErr);
               const errMsg = pollErr instanceof Error ? pollErr.message : String(pollErr);
-              if (/HTTP (400|404|405|501)\b/i.test(errMsg)) {
+              if (
+                errStatus === 400 ||
+                errStatus === 404 ||
+                errStatus === 405 ||
+                errStatus === 501 ||
+                /HTTP (400|404|405|501)\b|찾을 수 없습니다|지원하지 않습니다/i.test(errMsg)
+              ) {
                 pollStopped = true;
                 if (progressInterval !== null) {
                   window.clearInterval(progressInterval);
@@ -1458,8 +1480,9 @@ async function generateViaChatMultimodal(
       signal: params.signal,
     });
   } catch (err) {
+    const errStatus = getErrorHttpStatus(err);
     const msg = err instanceof Error ? err.message : String(err);
-    if (/400/.test(msg) && /modalit/i.test(msg)) {
+    if ((errStatus === 400 || /400/.test(msg)) && /modalit/i.test(msg)) {
       res = await resolveRemoteOrJsonCall({
         targetUrl: completionsUrl,
         method: 'POST',
@@ -1469,11 +1492,11 @@ async function generateViaChatMultimodal(
         timeoutMs: 180000,
         signal: params.signal,
       });
-    } else if (/401|403/.test(msg)) {
+    } else if (errStatus === 401 || errStatus === 403 || /401|403|인증이 필요|접근 권한이 없/.test(msg)) {
       throw new Error('OpenRouter API 키 인증에 실패했습니다. [설정 → 모델 · API]에서 키를 확인해 주세요.');
-    } else if (/402/.test(msg)) {
+    } else if (errStatus === 402 || /402|잔액이 부족/.test(msg)) {
       throw new Error('OpenRouter 크레딧이 부족합니다. 잔액을 확인하거나 다른 이미지 툴을 선택해 주세요.');
-    } else if (/429/.test(msg)) {
+    } else if (errStatus === 429 || /429|요청이 너무 많/.test(msg)) {
       throw new Error('OpenRouter 요청 한도를 초과했습니다. 잠시 후 다시 시도해 주세요.');
     } else {
       throw err;
@@ -1597,14 +1620,15 @@ async function generateViaNovelAi(
       signal: params.signal,
     });
   } catch (err) {
+    const errStatus = getErrorHttpStatus(err);
     const msg = err instanceof Error ? err.message : String(err);
-    if (/401|403/.test(msg)) {
+    if (errStatus === 401 || errStatus === 403 || /401|403|인증이 필요|접근 권한이 없/.test(msg)) {
       throw new Error('NovelAI API 토큰 인증에 실패했습니다. [설정 → 모델 · API]에서 pst- 토큰을 확인해 주세요.');
     }
-    if (/402/.test(msg)) {
+    if (errStatus === 402 || /402|잔액이 부족/.test(msg)) {
       throw new Error('NovelAI Anlas 잔액이 부족하거나 구독 상태를 확인해 주세요.');
     }
-    if (/429/.test(msg)) {
+    if (errStatus === 429 || /429|요청이 너무 많/.test(msg)) {
       throw new Error('NovelAI 동시 생성 제한에 걸렸습니다. 잠시 후 다시 시도해 주세요.');
     }
     throw err;
@@ -3253,16 +3277,6 @@ function alignSdDimensions(
   };
 }
 
-function parseCustomSigmasList(raw?: string): number[] | undefined {
-  const trimmed = (raw || '').trim();
-  if (!trimmed) return undefined;
-  const nums = trimmed
-    .split(/[,\s]+/)
-    .map((s) => Number(s.trim()))
-    .filter((n) => Number.isFinite(n) && n >= 0);
-  return nums.length >= 2 ? nums : undefined;
-}
-
 function parseSkipLayersList(raw?: string): number[] | undefined {
   const trimmed = (raw || '').trim();
   if (!trimmed) return undefined;
@@ -3654,9 +3668,11 @@ export function buildSdCppImgGenPayload(options: {
     resolvedLoras,
     availableLoras: availableLoras || [],
   });
-  const basePrompt = inlineMerge.cleanedPrompt;
+  const basePrompt = sanitizeSdCppPromptAttention(inlineMerge.cleanedPrompt);
   const effectiveResolvedLoras = inlineMerge.mergedLoras;
-  const negPrompt = (params.negativePrompt ?? settings.imgNegativePrompt).trim();
+  const negPrompt = sanitizeSdCppPromptAttention(
+    (params.negativePrompt ?? settings.imgNegativePrompt).trim()
+  );
   const { width, height } = alignSdDimensions(settings.imgWidth, settings.imgHeight, selectedModel);
   const steps = Math.max(1, Math.min(1000, Math.round(settings.imgSteps || 20)));
 
@@ -3699,12 +3715,27 @@ export function buildSdCppImgGenPayload(options: {
   if (typeof adv.timestepShift === 'number' && Number.isFinite(adv.timestepShift)) {
     sampleParams.shifted_timestep = Math.round(adv.timestepShift);
   }
+  const familyModelHint = selectedModel
+    ? selectedModel
+    : settings.sdModelName
+      ? { name: settings.sdModelName }
+      : null;
+  const detectedFamily = familyModelHint ? detectSdModelFamily(familyModelHint) : undefined;
   if (typeof adv.flowShift === 'number' && Number.isFinite(adv.flowShift)) {
     sampleParams.flow_shift = adv.flowShift;
+  } else if (adv.autoFlowShift === true && isFlowMatchingDitFamily(detectedFamily)) {
+    sampleParams.flow_shift = computeAdaptiveDitFlowShift(width, height, detectedFamily);
   }
-  const customSigmas = parseCustomSigmasList(adv.customSigmas);
-  if (customSigmas) {
-    sampleParams.custom_sigmas = customSigmas;
+  const explicitCustomSigmas = parseCustomSigmasList(adv.customSigmas);
+  const effectiveCustomSigmas =
+    explicitCustomSigmas ||
+    (!adv.customSigmas?.trim() &&
+    steps === 8 &&
+    isQwenImage21TurboModel(selectedModel, settings.sdModelName)
+      ? [...QWEN_IMAGE_2_1_TURBO_CUSTOM_SIGMAS]
+      : undefined);
+  if (effectiveCustomSigmas) {
+    sampleParams.custom_sigmas = effectiveCustomSigmas;
   }
 
   const payload: Record<string, unknown> = {
@@ -3962,9 +3993,10 @@ async function cancelNativeSdCppJobWithRetry(
   try {
     await sendCancel();
   } catch (err) {
+    const errStatus = getErrorHttpStatus(err);
     const msg = err instanceof Error ? err.message : String(err);
     // routes_sdcpp.cpp returns 409 if a queued job transitioned to generating right before cancel; retry once to set cancel_requested
-    if (/409/.test(msg)) {
+    if (errStatus === 409 || /409|다른 작업을 처리 중/.test(msg)) {
       await new Promise((r) => setTimeout(r, 140));
       await sendCancel().catch(() => {});
     }
@@ -4137,8 +4169,14 @@ async function generateViaNativeSdCpp(options: {
       signal: params.signal,
     });
   } catch (submitErr) {
+    const submitStatus = getErrorHttpStatus(submitErr);
     const submitMsg = submitErr instanceof Error ? submitErr.message : String(submitErr);
-    if (!params.signal?.aborted && /(?:409|429|busy|queue is full)/i.test(submitMsg)) {
+    if (
+      !params.signal?.aborted &&
+      (submitStatus === 409 ||
+        submitStatus === 429 ||
+        /(?:409|429|busy|queue is full|다른 작업을 처리 중|요청이 너무 많)/i.test(submitMsg))
+    ) {
       await drainResidualNativeSdCppJob(rootBase, token, extraHeaders, params.signal);
       await new Promise((r) => setTimeout(r, 650));
       submitRes = await resolveRemoteOrJsonCall({
@@ -5697,9 +5735,10 @@ async function generateViaLanaLocalSd(
     }
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') throw err;
+    const errStatus = getErrorHttpStatus(err);
     const msg = err instanceof Error ? err.message : String(err);
-    if (/409/.test(msg)) {
-      throw new Error(`SD 엔진(${rootBase})이 현재 다른 이미지를 생성 중입니다 (HTTP 409). 잠시 후 다시 시도해 주세요.`);
+    if (errStatus === 409 || /409|다른 작업을 처리 중/.test(msg)) {
+      throw new Error(`SD 엔진(${rootBase})이 현재 다른 이미지를 생성 중입니다. 잠시 후 다시 시도해 주세요.`);
     }
     if (/failed to fetch|network|econnrefused|load failed|connection refused/i.test(msg)) {
       throw new Error(

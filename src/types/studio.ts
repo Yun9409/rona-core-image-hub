@@ -268,6 +268,7 @@ export interface SdAdvancedSamplingConfig {
   imageCfgScale?: number;
   eta?: number;
   flowShift?: number;
+  autoFlowShift?: boolean;
   timestepShift?: number;
   customSigmas?: string;
   extraArgs?: string;

@@ -13,6 +13,7 @@ import type {
   SdModelVariantTag,
   SdModelWorkState,
   SdSharedStoragePaths,
+  SdSlgConfig,
   SdStepCacheConfig,
   SdStudioSettings,
   SdTaeDecodeMode,
@@ -628,6 +629,242 @@ export const SD_LORA_APPLY_MODES: Array<'default' | 'auto' | 'immediately' | 'at
   'immediately',
   'at_runtime',
 ];
+
+export const QWEN_IMAGE_2_1_TURBO_CUSTOM_SIGMAS: readonly number[] = Object.freeze([
+  1.0,
+  0.978453,
+  0.95418,
+  0.926626,
+  0.89508,
+  0.845148,
+  0.704534,
+  0.414568,
+  0.0,
+]);
+
+export const MOSS_RECOMMENDED_SLG: Readonly<Required<SdSlgConfig>> = Object.freeze({
+  scale: 2.5,
+  skipLayers: '22, 24, 26',
+  layerStart: 0.01,
+  layerEnd: 0.2,
+});
+
+export function getMossRecommendedSlgConfig(): SdSlgConfig {
+  return { ...MOSS_RECOMMENDED_SLG };
+}
+
+const FLOW_MATCHING_DIT_FAMILIES = new Set<string>([
+  'moss',
+  'anima_qwen',
+  'flux',
+  'sd3',
+  'wan',
+  'z_image',
+  'other_dit',
+]);
+
+export function isFlowMatchingDitFamily(family?: string): boolean {
+  const norm = String(family || '').trim().toLowerCase();
+  if (!norm) return false;
+  if (FLOW_MATCHING_DIT_FAMILIES.has(norm)) return true;
+  return /\b(flux|moss|qwen|anima|z[_-]?image|sd3|wan|chroma|dit|lumina|hidream)\b/i.test(norm);
+}
+
+export function computeAdaptiveDitFlowShift(
+  width: number,
+  height: number,
+  family?: string
+): number {
+  void family;
+  const safeW = Number.isFinite(width) && width > 0 ? width : 1024;
+  const safeH = Number.isFinite(height) && height > 0 ? height : 1024;
+  const seqLen = Math.max(64, Math.round(safeW / 16) * Math.round(safeH / 16));
+  const baseSeq = 256;
+  const maxSeq = 4096;
+  const baseShift = 0.5;
+  const maxShift = 1.15;
+  const slope = (maxShift - baseShift) / (maxSeq - baseSeq);
+  const raw = baseShift + (seqLen - baseSeq) * slope;
+  const clamped = Math.min(1.35, Math.max(0.5, raw));
+  return Number(clamped.toFixed(4));
+}
+
+export function parseCustomSigmasList(raw?: string): number[] | undefined {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return undefined;
+  const normalizedPreset = trimmed.toLowerCase().replace(/[\s_]+/g, '-');
+  if (
+    normalizedPreset === 'qwen-image-2.1-turbo' ||
+    normalizedPreset === 'qwen-image-2-1-turbo'
+  ) {
+    return [...QWEN_IMAGE_2_1_TURBO_CUSTOM_SIGMAS];
+  }
+  const nums = trimmed
+    .split(/[,\s]+/)
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n) && n >= 0);
+  return nums.length >= 2 ? nums : undefined;
+}
+
+export function isQwenImage21TurboModel(
+  model?: Partial<SdModelConfig> | null,
+  fallbackName?: string
+): boolean {
+  if (model?.kind === 'api') return false;
+  const raw = [
+    model?.name,
+    model?.diffusionModelPath,
+    model?.checkpointPath,
+    ...(model?.tags || []),
+    fallbackName,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  if (!raw) return false;
+  if (/qwen[-_.\s]?image[-_.\s]?2[._-]?1[-_.\s]?turbo/.test(raw)) return true;
+  const norm = raw.replace(/[-_/\\]+/g, ' ');
+  const hasQwen = /\bqwen/.test(norm);
+  const has21 = /(?:^|[^0-9])2[.\s]1(?:[^0-9]|$)/.test(norm);
+  const hasTurbo = /\bturbo\b/.test(norm);
+  return hasQwen && has21 && hasTurbo;
+}
+
+function isBackslashEscaped(str: string, index: number): boolean {
+  let count = 0;
+  for (let i = index - 1; i >= 0 && str[i] === '\\'; i--) {
+    count++;
+  }
+  return count % 2 === 1;
+}
+
+/**
+ * Protects natural-language parenthetical expressions containing colons + numbers
+ * (e.g. `(clock showing 10:30)`, `(aspect 16:9)`, `(age: 18)`, `(ISO: 400)`) from
+ * being misparsed by stable-diffusion.cpp `parse_prompt_attention` as massive
+ * attention weights, while preserving intentional A1111 weights `(tag:1.2)` (0..5),
+ * plain emphasis `(smile)`, non-numeric colons `(camera: 50mm lens)`, and already
+ * escaped `\(...\)` spans.
+ */
+export function sanitizeSdCppPromptAttention(prompt: string): string {
+  const src = typeof prompt === 'string' ? prompt : String(prompt ?? '');
+  if (!src || !src.includes('(') || !src.includes(':')) return src;
+
+  const openStack: number[] = [];
+  const escapePositions = new Set<number>();
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch === '(') {
+      openStack.push(i);
+    } else if (ch === ')') {
+      if (openStack.length === 0) continue;
+      const openIdx = openStack.pop()!;
+      const inner = src.slice(openIdx + 1, i);
+      const tailMatch = /:(\s*)([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*$/.exec(inner);
+      if (!tailMatch) continue;
+      const colonIdx = tailMatch.index;
+      if (isBackslashEscaped(inner, colonIdx)) continue;
+
+      const beforeColon = inner.slice(0, colonIdx);
+      const wsAfterColon = tailMatch[1] || '';
+      const weight = Number(tailMatch[2]);
+
+      const isNumericRatioOrTime = /(?:^|[^A-Za-z0-9_])\d+(?:\.\d+)?\s*$/.test(beforeColon);
+      const hasSpaceAfterColon = wsAfterColon.length > 0;
+      const isOutOfSafeWeightRange = !Number.isFinite(weight) || weight < 0 || weight > 5;
+      const hasEmptySubject = beforeColon.trim().length === 0;
+
+      if (
+        isNumericRatioOrTime ||
+        hasSpaceAfterColon ||
+        isOutOfSafeWeightRange ||
+        hasEmptySubject
+      ) {
+        escapePositions.add(openIdx);
+        escapePositions.add(i);
+      }
+    }
+  }
+
+  if (escapePositions.size === 0) return src;
+  let out = '';
+  for (let i = 0; i < src.length; i++) {
+    out += escapePositions.has(i) ? `\\${src[i]}` : src[i];
+  }
+  return out;
+}
+
+export function formatHttpStatusErrorMessage(
+  status: number,
+  rawDetail?: string,
+  contextLabel?: string
+): string {
+  const code = Number.isFinite(status) ? Math.trunc(status) : 0;
+  let base: string;
+  if (code <= 0) {
+    base = '서버와 연결할 수 없습니다';
+  } else if (code === 400) {
+    base = '요청 형식이 올바르지 않습니다';
+  } else if (code === 401) {
+    base = '인증이 필요합니다. 토큰 또는 API 키를 확인해 주세요';
+  } else if (code === 402) {
+    base = '크레딧 또는 잔액이 부족합니다';
+  } else if (code === 403) {
+    base = '접근 권한이 없습니다. 토큰 또는 라이선스 동의를 확인해 주세요';
+  } else if (code === 404) {
+    base = '요청한 리소스를 찾을 수 없습니다';
+  } else if (code === 405 || code === 501) {
+    base = '서버가 해당 요청 방식을 지원하지 않습니다';
+  } else if (code === 408 || code === 504) {
+    base = '서버 응답 시간 초과가 발생했습니다';
+  } else if (code === 409) {
+    base = '서버가 다른 작업을 처리 중입니다. 잠시 후 다시 시도해 주세요';
+  } else if (code === 429) {
+    base = '요청이 너무 많습니다. 잠시 후 다시 시도해 주세요';
+  } else if (code === 502 || code === 503) {
+    base = '원격 서버가 일시적으로 응답하지 않습니다. 잠시 후 다시 시도해 주세요';
+  } else if (code >= 500) {
+    base = '서버 처리 중 오류가 발생했습니다';
+  } else {
+    base = '요청을 처리하지 못했습니다';
+  }
+
+  const prefix = contextLabel ? `${contextLabel}: ${base}` : base;
+  const trimmed = String(rawDetail || '').trim();
+  if (!trimmed || /^<!doctype|^<html|^HTTP\s+\d+\s*$/i.test(trimmed)) {
+    return prefix;
+  }
+  const cleanDetail = trimmed
+    .replace(/^HTTP\s+\d+\s*[:\-]?\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 220);
+  return cleanDetail ? `${prefix} (${cleanDetail})` : prefix;
+}
+
+export function createHttpStatusError(
+  status: number,
+  rawDetail?: string,
+  contextLabel?: string
+): Error & { httpStatus?: number } {
+  const err = new Error(
+    formatHttpStatusErrorMessage(status, rawDetail, contextLabel)
+  ) as Error & { httpStatus?: number };
+  if (Number.isFinite(status) && status > 0) {
+    err.httpStatus = Math.trunc(status);
+  }
+  return err;
+}
+
+export function getErrorHttpStatus(err: unknown): number | undefined {
+  const st = (err as { httpStatus?: unknown } | null)?.httpStatus;
+  return typeof st === 'number' && Number.isFinite(st) ? st : undefined;
+}
 
 export function normalizeSdTaeDecodeMode(raw?: string): SdTaeDecodeMode {
   const clean = String(raw || '').trim().toLowerCase();
@@ -2409,15 +2646,46 @@ export function buildActiveSdPayloadExtensions(
 
   // 6. Advanced Sampling
   const adv = studio.advancedSampling;
+  const effStepsForAdv = Math.max(1, Math.round(settings.imgSteps || 20));
+  const effWidthForAdv = Math.max(64, Math.round(Number(settings.imgWidth) || 1024));
+  const effHeightForAdv = Math.max(64, Math.round(Number(settings.imgHeight) || 1024));
+  const familyModelHint: Partial<SdModelConfig> | null = model
+    ? model
+    : settings.sdModelName || settings.pcServerSdModelId
+      ? { name: settings.sdModelName || settings.pcServerSdModelId }
+      : null;
+  const detectedFamilyForAdv = familyModelHint ? detectSdModelFamily(familyModelHint) : undefined;
+  const effectiveFlowShift =
+    typeof adv.flowShift === 'number' && Number.isFinite(adv.flowShift)
+      ? adv.flowShift
+      : adv.autoFlowShift === true && isFlowMatchingDitFamily(detectedFamilyForAdv)
+        ? computeAdaptiveDitFlowShift(effWidthForAdv, effHeightForAdv, detectedFamilyForAdv)
+        : undefined;
+  const rawCustomSigmasStr = adv.customSigmas?.trim() || '';
+  const parsedCustomSigmas = rawCustomSigmasStr
+    ? parseCustomSigmasList(rawCustomSigmasStr)
+    : effStepsForAdv === 8 &&
+        isQwenImage21TurboModel(model, settings.sdModelName || settings.pcServerSdModelId)
+      ? [...QWEN_IMAGE_2_1_TURBO_CUSTOM_SIGMAS]
+      : undefined;
+
   putIfDefined(topLevel, 'eta', adv.eta);
   putIfDefined(topLevel, 'image_cfg_scale', adv.imageCfgScale);
-  putIfDefined(genExt, 'flowShift', adv.flowShift);
+  if (adv.autoFlowShift === true) {
+    genExt.autoFlowShift = true;
+  }
+  putIfDefined(genExt, 'flowShift', effectiveFlowShift);
   putIfDefined(genExt, 'timestepShift', adv.timestepShift);
-  putIfDefined(genExt, 'customSigmas', adv.customSigmas);
+  if (parsedCustomSigmas) {
+    genExt.customSigmas = parsedCustomSigmas;
+    topLevel.custom_sigmas = parsedCustomSigmas;
+  } else if (rawCustomSigmasStr) {
+    genExt.customSigmas = rawCustomSigmasStr;
+    topLevel.custom_sigmas = rawCustomSigmasStr;
+  }
   putIfDefined(genExt, 'extraArgs', adv.extraArgs);
-  if (adv.flowShift !== undefined) topLevel.flow_shift = adv.flowShift;
+  if (effectiveFlowShift !== undefined) topLevel.flow_shift = effectiveFlowShift;
   if (adv.timestepShift !== undefined) topLevel.timestep_shift = adv.timestepShift;
-  if (adv.customSigmas?.trim()) topLevel.custom_sigmas = adv.customSigmas.trim();
   if (adv.extraArgs?.trim()) {
     try {
       const parsed = JSON.parse(adv.extraArgs);
