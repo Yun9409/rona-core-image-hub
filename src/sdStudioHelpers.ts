@@ -13,6 +13,7 @@ import type {
   SdModelVariantTag,
   SdModelWorkState,
   SdSharedStoragePaths,
+  SdStepCacheConfig,
   SdStudioSettings,
   SdTriState,
 } from './types/studio';
@@ -644,8 +645,167 @@ export const SD_STEP_CACHE_MODES: string[] = [
   'ucache',
   'dbcache',
   'taylorseer',
-  'cache_dit',
+  'cache-dit',
+  'spectrum',
 ];
+
+export const SD_STEP_CACHE_SUPPORTED_MODES = new Set<string>([
+  'disabled',
+  'easycache',
+  'ucache',
+  'dbcache',
+  'taylorseer',
+  'cache-dit',
+  'spectrum',
+]);
+
+export const SD_STEP_CACHE_LOW_STEP_LIMIT = 8;
+
+export function normalizeSdStepCacheMode(raw?: string): string {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (!clean || clean === 'default') return 'default';
+  if (clean === 'cache_dit') return 'cache-dit';
+  return SD_STEP_CACHE_SUPPORTED_MODES.has(clean) ? clean : 'default';
+}
+
+export function normalizeSdStepCacheConfig(
+  raw?: Partial<SdStepCacheConfig> | null,
+  fallback: SdStepCacheConfig = DEFAULT_SD_STUDIO_SETTINGS.stepCache
+): SdStepCacheConfig {
+  const merged: SdStepCacheConfig = {
+    ...fallback,
+    ...(raw || {}),
+  };
+  merged.mode = normalizeSdStepCacheMode(merged.mode);
+  return merged;
+}
+
+function formatCacheOptionNumber(val: number): string {
+  return String(Number(val.toFixed(6)));
+}
+
+function normalizeCachePercentRatio(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return undefined;
+  if (raw <= 1) return raw;
+  if (raw <= 100) return raw / 100;
+  return undefined;
+}
+
+export function buildSdCppCacheOptionString(
+  sc: SdStepCacheConfig,
+  normalizedMode: string
+): string | undefined {
+  const mode = normalizeSdStepCacheMode(normalizedMode);
+  if (mode === 'default' || mode === 'disabled') return undefined;
+  const parts: string[] = [];
+
+  if (mode === 'easycache' || mode === 'ucache') {
+    if (typeof sc.reuseThreshold === 'number' && Number.isFinite(sc.reuseThreshold) && sc.reuseThreshold >= 0) {
+      parts.push(`threshold=${formatCacheOptionNumber(sc.reuseThreshold)}`);
+    }
+    const rawStart = normalizeCachePercentRatio(sc.startPercent);
+    const rawEnd = normalizeCachePercentRatio(sc.endPercent);
+    const validStart = rawStart !== undefined && rawStart >= 0 && rawStart < 1 ? rawStart : undefined;
+    const validEnd = rawEnd !== undefined && rawEnd > 0 && rawEnd <= 1 ? rawEnd : undefined;
+    if (validStart !== undefined && validEnd !== undefined) {
+      if (validStart < validEnd) {
+        parts.push(`start=${formatCacheOptionNumber(validStart)}`);
+        parts.push(`end=${formatCacheOptionNumber(validEnd)}`);
+      }
+    } else if (validStart !== undefined) {
+      parts.push(`start=${formatCacheOptionNumber(validStart)}`);
+    } else if (validEnd !== undefined) {
+      parts.push(`end=${formatCacheOptionNumber(validEnd)}`);
+    }
+    if (typeof sc.errorDecayRate === 'number' && Number.isFinite(sc.errorDecayRate) && sc.errorDecayRate >= 0) {
+      parts.push(`decay=${formatCacheOptionNumber(sc.errorDecayRate)}`);
+    }
+    if (
+      typeof sc.relativeL1Threshold === 'number' &&
+      Number.isFinite(sc.relativeL1Threshold) &&
+      sc.relativeL1Threshold >= 0
+    ) {
+      parts.push(`relative=${formatCacheOptionNumber(sc.relativeL1Threshold)}`);
+    }
+  } else if (mode === 'dbcache' || mode === 'taylorseer' || mode === 'cache-dit') {
+    if (typeof sc.fnComputeBlocks === 'number' && Number.isFinite(sc.fnComputeBlocks) && sc.fnComputeBlocks >= 0) {
+      parts.push(`Fn=${Math.round(sc.fnComputeBlocks)}`);
+    }
+    if (typeof sc.bnComputeBlocks === 'number' && Number.isFinite(sc.bnComputeBlocks) && sc.bnComputeBlocks >= 0) {
+      parts.push(`Bn=${Math.round(sc.bnComputeBlocks)}`);
+    }
+    if (
+      typeof sc.residualDiffThreshold === 'number' &&
+      Number.isFinite(sc.residualDiffThreshold) &&
+      sc.residualDiffThreshold >= 0
+    ) {
+      parts.push(`threshold=${formatCacheOptionNumber(sc.residualDiffThreshold)}`);
+    }
+    if (typeof sc.maxWarmupSteps === 'number' && Number.isFinite(sc.maxWarmupSteps) && sc.maxWarmupSteps >= 0) {
+      parts.push(`warmup=${Math.round(sc.maxWarmupSteps)}`);
+    }
+  } else if (mode === 'spectrum') {
+    if (typeof sc.spectrumW === 'number' && Number.isFinite(sc.spectrumW)) {
+      parts.push(`w=${formatCacheOptionNumber(sc.spectrumW)}`);
+    }
+    if (typeof sc.spectrumM === 'number' && Number.isFinite(sc.spectrumM) && sc.spectrumM >= 0) {
+      parts.push(`m=${Math.round(sc.spectrumM)}`);
+    }
+    if (typeof sc.spectrumLam === 'number' && Number.isFinite(sc.spectrumLam)) {
+      parts.push(`lam=${formatCacheOptionNumber(sc.spectrumLam)}`);
+    }
+    if (typeof sc.spectrumWindow === 'number' && Number.isFinite(sc.spectrumWindow) && sc.spectrumWindow >= 0) {
+      parts.push(`window=${Math.round(sc.spectrumWindow)}`);
+    }
+    if (typeof sc.spectrumFlex === 'number' && Number.isFinite(sc.spectrumFlex)) {
+      parts.push(`flex=${formatCacheOptionNumber(sc.spectrumFlex)}`);
+    }
+    if (typeof sc.maxWarmupSteps === 'number' && Number.isFinite(sc.maxWarmupSteps) && sc.maxWarmupSteps >= 0) {
+      parts.push(`warmup=${Math.round(sc.maxWarmupSteps)}`);
+    }
+    const rawStop = normalizeCachePercentRatio(sc.spectrumStopPercent);
+    if (rawStop !== undefined && rawStop > 0 && rawStop <= 1) {
+      parts.push(`stop=${formatCacheOptionNumber(rawStop)}`);
+    }
+  }
+
+  return parts.length > 0 ? parts.join(',') : undefined;
+}
+
+export interface ResolvedSdCppStepCache {
+  cacheMode: string;
+  cacheOption?: string;
+  scmMask?: string;
+  scmPolicyDynamic?: boolean;
+}
+
+export function resolveEffectiveSdStepCache(
+  sc: SdStepCacheConfig | undefined,
+  sampleSteps: number
+): ResolvedSdCppStepCache | null {
+  if (!sc) return null;
+  const normalizedMode = normalizeSdStepCacheMode(sc.mode);
+  if (normalizedMode === 'default' || !SD_STEP_CACHE_SUPPORTED_MODES.has(normalizedMode)) {
+    return null;
+  }
+  const safeSteps = Number.isFinite(sampleSteps) ? Math.round(sampleSteps) : 20;
+  if (
+    normalizedMode !== 'disabled' &&
+    safeSteps <= SD_STEP_CACHE_LOW_STEP_LIMIT &&
+    sc.allowLowStepCache !== true
+  ) {
+    return null;
+  }
+  const result: ResolvedSdCppStepCache = { cacheMode: normalizedMode };
+  if (normalizedMode !== 'disabled') {
+    const cacheOption = buildSdCppCacheOptionString(sc, normalizedMode);
+    if (cacheOption) result.cacheOption = cacheOption;
+    if (sc.scmMask?.trim()) result.scmMask = sc.scmMask.trim();
+    if (sc.scmPolicy === 'dynamic') result.scmPolicyDynamic = true;
+    else if (sc.scmPolicy === 'static') result.scmPolicyDynamic = false;
+  }
+  return result;
+}
 
 export const SD_PULID_MODES: string[] = ['default', 'fidelity', 'extremely_style'];
 
@@ -1779,10 +1939,7 @@ export function resolveSdStudioSettings(raw?: Partial<SdStudioSettings>): SdStud
       ...DEFAULT_SD_STUDIO_SETTINGS.vaeTiling,
       ...(raw?.vaeTiling || {}),
     },
-    stepCache: {
-      ...DEFAULT_SD_STUDIO_SETTINGS.stepCache,
-      ...(raw?.stepCache || {}),
-    },
+    stepCache: normalizeSdStepCacheConfig(raw?.stepCache, DEFAULT_SD_STUDIO_SETTINGS.stepCache),
     sdPerModelSettings:
       raw?.sdPerModelSettings && typeof raw.sdPerModelSettings === 'object'
         ? { ...raw.sdPerModelSettings }
@@ -2273,24 +2430,43 @@ export function buildActiveSdPayloadExtensions(
   putIfDefined(vtObj, 'relSizeY', studio.vaeTiling.relSizeY);
   if (Object.keys(vtObj).length > 0) genExt.vaeTiling = vtObj;
 
-  // 12. Step Cache
-  const sc = studio.stepCache;
-  const scObj: Record<string, unknown> = {};
-  if (sc.mode && sc.mode !== 'default') scObj.mode = sc.mode;
-  putIfDefined(scObj, 'reuseThreshold', sc.reuseThreshold);
-  putIfDefined(scObj, 'startPercent', sc.startPercent);
-  putIfDefined(scObj, 'endPercent', sc.endPercent);
-  putIfDefined(scObj, 'errorDecayRate', sc.errorDecayRate);
-  putIfDefined(scObj, 'relativeL1Threshold', sc.relativeL1Threshold);
-  putIfDefined(scObj, 'maxCachedSteps', sc.maxCachedSteps);
-  putIfDefined(scObj, 'fnComputeBlocks', sc.fnComputeBlocks);
-  putIfDefined(scObj, 'bnComputeBlocks', sc.bnComputeBlocks);
-  putIfDefined(scObj, 'residualDiffThreshold', sc.residualDiffThreshold);
-  putIfDefined(scObj, 'maxWarmupSteps', sc.maxWarmupSteps);
-  putIfDefined(scObj, 'maxContinuousCachedSteps', sc.maxContinuousCachedSteps);
-  putIfDefined(scObj, 'scmMask', sc.scmMask);
-  putIfDefined(scObj, 'scmPolicy', sc.scmPolicy);
-  if (Object.keys(scObj).length > 0) genExt.stepCache = scObj;
+  // 12. Step Cache (normalized mode, cache_option, and low-step protection)
+  const sc = normalizeSdStepCacheConfig(studio.stepCache);
+  const effSteps = Math.max(1, Math.round(settings.imgSteps || 20));
+  const resolvedCache = resolveEffectiveSdStepCache(sc, effSteps);
+  if (resolvedCache) {
+    const scObj: Record<string, unknown> = {
+      mode: resolvedCache.cacheMode,
+    };
+    if (resolvedCache.cacheOption) {
+      scObj.cacheOption = resolvedCache.cacheOption;
+      scObj.cache_option = resolvedCache.cacheOption;
+    }
+    putIfDefined(scObj, 'reuseThreshold', sc.reuseThreshold);
+    putIfDefined(scObj, 'startPercent', sc.startPercent);
+    putIfDefined(scObj, 'endPercent', sc.endPercent);
+    putIfDefined(scObj, 'errorDecayRate', sc.errorDecayRate);
+    putIfDefined(scObj, 'relativeL1Threshold', sc.relativeL1Threshold);
+    putIfDefined(scObj, 'maxCachedSteps', sc.maxCachedSteps);
+    putIfDefined(scObj, 'fnComputeBlocks', sc.fnComputeBlocks);
+    putIfDefined(scObj, 'bnComputeBlocks', sc.bnComputeBlocks);
+    putIfDefined(scObj, 'residualDiffThreshold', sc.residualDiffThreshold);
+    putIfDefined(scObj, 'maxWarmupSteps', sc.maxWarmupSteps);
+    putIfDefined(scObj, 'maxContinuousCachedSteps', sc.maxContinuousCachedSteps);
+    putIfDefined(scObj, 'spectrumW', sc.spectrumW);
+    putIfDefined(scObj, 'spectrumM', sc.spectrumM);
+    putIfDefined(scObj, 'spectrumLam', sc.spectrumLam);
+    putIfDefined(scObj, 'spectrumWindow', sc.spectrumWindow);
+    putIfDefined(scObj, 'spectrumFlex', sc.spectrumFlex);
+    putIfDefined(scObj, 'spectrumStopPercent', sc.spectrumStopPercent);
+    if (sc.allowLowStepCache === true) scObj.allowLowStepCache = true;
+    if (resolvedCache.scmMask) scObj.scmMask = resolvedCache.scmMask;
+    putIfDefined(scObj, 'scmPolicy', sc.scmPolicy);
+    if (typeof resolvedCache.scmPolicyDynamic === 'boolean') {
+      scObj.scmPolicyDynamic = resolvedCache.scmPolicyDynamic;
+    }
+    genExt.stepCache = scObj;
+  }
 
   const hasLoad = Object.keys(loadExt).length > 0;
   const hasGen = Object.keys(genExt).length > 0;
@@ -2326,7 +2502,62 @@ export function createDefaultSdModelWorkState(
   let negativePrompt = DEFAULT_SD_NEGATIVE_PROMPT;
   let clipSkip: number | undefined;
 
-  if (family === 'sd15') {
+  const rawHaystack = [
+    model?.name,
+    model?.diffusionModelPath,
+    model?.checkpointPath,
+    ...(model?.tags || []),
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  const normHaystack = rawHaystack.replace(/[_\-./\\]+/g, ' ');
+  const isApiModel = model?.kind === 'api' || family === 'api';
+  const hasKlein = !isApiModel && /\bklein\b/.test(normHaystack);
+  const hasQwen = !isApiModel && /\bqwen\b/.test(normHaystack);
+  const hasMoss = !isApiModel && (family === 'moss' || /\bmoss\b/.test(normHaystack));
+  const hasAnima = !isApiModel && /\banima\b/.test(normHaystack);
+  const hasTurbo = !isApiModel && /\bturbo\b/.test(normHaystack);
+  const hasMossFast =
+    !isApiModel &&
+    (/\b(?:fast|4step|turbo)\b/.test(normHaystack) || /\b4\s+step\b/.test(normHaystack));
+
+  if (hasKlein) {
+    steps = 4;
+    cfgScale = 1;
+    distilledCfg = 1;
+    sampler = 'euler';
+    scheduler = 'simple';
+    negativePrompt = '';
+  } else if (hasQwen && hasTurbo) {
+    steps = 8;
+    cfgScale = 1;
+    distilledCfg = 1;
+    sampler = 'euler';
+    scheduler = 'simple';
+    negativePrompt = '';
+  } else if (hasMoss && hasMossFast) {
+    steps = 4;
+    cfgScale = 1;
+    distilledCfg = 1;
+    sampler = 'euler';
+    scheduler = 'simple';
+    negativePrompt = '';
+  } else if (hasAnima && hasTurbo) {
+    steps = 10;
+    cfgScale = 1.5;
+    distilledCfg = 1;
+    sampler = 'euler';
+    scheduler = 'simple';
+    negativePrompt = '';
+  } else if (hasMoss) {
+    steps = 25;
+    cfgScale = 3.5;
+    distilledCfg = 3.5;
+    sampler = 'euler';
+    scheduler = 'simple';
+    negativePrompt = '';
+  } else if (family === 'sd15') {
     width = 512;
     height = 512;
     steps = 25;
@@ -2349,7 +2580,6 @@ export function createDefaultSdModelWorkState(
     scheduler = 'simple';
     negativePrompt = '';
   } else if (
-    family === 'moss' ||
     family === 'anima_qwen' ||
     family === 'sd3' ||
     family === 'wan' ||
@@ -2522,7 +2752,7 @@ export function normalizeSdModelWorkState(
       ...(raw.vaeTiling || {}),
       ...(tileSizeX !== undefined ? { tileSizeX } : {}),
     },
-    stepCache: { ...base.stepCache, ...(raw.stepCache || {}) },
+    stepCache: normalizeSdStepCacheConfig(raw.stepCache, base.stepCache),
     loras: Array.isArray(raw.loras) ? raw.loras.map((l) => ({ ...l })) : [],
   };
 }

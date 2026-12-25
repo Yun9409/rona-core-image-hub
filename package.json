@@ -1,6 +1,6 @@
 {
   "name": "@rona/core-image-hub",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "description": "Image generation backends, Model Hub downloader, ComfyUI workflow controls, gallery IDB, and vision analyzer for RONA-AI",
   "type": "module",
   "main": "./dist/index.js",
@@ -19,6 +19,7 @@
   ],
   "scripts": {
     "build": "tsc --emitDeclarationOnly && esbuild src/index.ts --bundle --format=esm --platform=neutral --external:react --external:fflate --external:@capacitor/core --outfile=dist/index.js",
+    "test": "node --test \"tests/*.test.mjs\"",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {},

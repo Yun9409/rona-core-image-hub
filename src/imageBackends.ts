@@ -23,8 +23,10 @@ import {
   isSdModelConvertibleToGguf,
   isSdVaultModelPath,
   normalizeModelMatchKey,
+  normalizeSdStepCacheMode,
   normalizeSdWeightType,
   resolveEffectiveSdSettingsForModel,
+  resolveEffectiveSdStepCache,
   resolveSdStudioSettings,
   resolveSharedSdFilePath,
   syncSdModelsRegistry,
@@ -2937,8 +2939,193 @@ const SDCPP_SUPPORTED_CACHE_MODES = new Set<string>([
   'ucache',
   'dbcache',
   'taylorseer',
-  'cache_dit',
+  'cache-dit',
+  'spectrum',
 ]);
+
+const INLINE_LORA_TAG_RE = /<lora:([^:>]+)(?::([+-]?\d+(?:\.\d+)?))?>/gi;
+
+export interface InlinePromptLoraRef {
+  name: string;
+  weight: number;
+}
+
+export interface SdCppAvailableLoraEntry {
+  path: string;
+  displayPath?: string;
+  name?: string;
+}
+
+export function extractInlineLoraTagsFromPrompt(prompt: string): {
+  cleanedPrompt: string;
+  inlineLoras: InlinePromptLoraRef[];
+} {
+  const raw = String(prompt || '');
+  if (!raw || !/<lora:/i.test(raw)) {
+    return { cleanedPrompt: raw.trim(), inlineLoras: [] };
+  }
+  const inlineLoras: InlinePromptLoraRef[] = [];
+  const regex = new RegExp(INLINE_LORA_TAG_RE.source, 'gi');
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(raw)) !== null) {
+    const name = String(match[1] || '').trim();
+    const weight = match[2] !== undefined ? Number(match[2]) : 1;
+    if (name && Number.isFinite(weight) && weight !== 0) {
+      inlineLoras.push({ name, weight });
+    }
+  }
+  const cleanedPrompt = raw
+    .replace(new RegExp(INLINE_LORA_TAG_RE.source, 'gi'), '')
+    .replace(/(?:\s*,\s*){2,}/g, ', ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[,\s]+|[,\s]+$/g, '')
+    .trim();
+  return { cleanedPrompt, inlineLoras };
+}
+
+function collectSdCppAvailableLoras(
+  capData?: Record<string, unknown> | null
+): SdCppAvailableLoraEntry[] {
+  const serverEntries: SdCppAvailableLoraEntry[] = [];
+  const seenEntryPaths = new Set<string>();
+  const addEntry = (pathVal?: unknown, displayVal?: unknown, nameVal?: unknown) => {
+    const p = typeof pathVal === 'string' ? pathVal.trim() : '';
+    const d = typeof displayVal === 'string' ? displayVal.trim() : '';
+    const n = typeof nameVal === 'string' ? nameVal.trim() : '';
+    if (!p && !d && !n) return;
+    const key = p || d || n;
+    if (seenEntryPaths.has(key)) return;
+    seenEntryPaths.add(key);
+    serverEntries.push({
+      path: p || d || n,
+      displayPath: d || undefined,
+      name: n || undefined,
+    });
+  };
+  if (capData && typeof capData === 'object') {
+    const rawAvailable = Array.isArray(capData.loras)
+      ? capData.loras
+      : Array.isArray(capData.available_loras)
+        ? capData.available_loras
+        : [];
+    for (const item of rawAvailable) {
+      if (typeof item === 'string') {
+        addEntry(item, item, item);
+      } else if (item && typeof item === 'object') {
+        const obj = item as Record<string, unknown>;
+        addEntry(obj.path, obj.display_path ?? obj.displayPath, obj.name);
+      }
+    }
+  }
+  return serverEntries;
+}
+
+function matchSdCppAvailableLoraEntry(
+  serverEntries: SdCppAvailableLoraEntry[],
+  rawSource: string,
+  extraName?: string
+): SdCppAvailableLoraEntry | undefined {
+  const cleanSource = rawSource.trim();
+  const baseName = cleanSource.split(/[\\/]/).pop() || cleanSource;
+  const cleanSourceLow = cleanSource.toLowerCase();
+  const baseNameLow = baseName.toLowerCase();
+  const wantedKey = normalizeModelMatchKey(cleanSource);
+  const wantedLoose = normalizeLooseLoraKey(cleanSource);
+  const wantedNameKey = extraName ? normalizeModelMatchKey(extraName) : '';
+  const wantedNameLoose = extraName ? normalizeLooseLoraKey(extraName) : '';
+
+  return serverEntries.find((entry) => {
+    const candidates = [entry.path, entry.displayPath, entry.name].filter(
+      (v): v is string => Boolean(v && v.trim())
+    );
+    for (const c of candidates) {
+      const cTrim = c.trim();
+      const cBase = cTrim.split(/[\\/]/).pop() || cTrim;
+      const cTrimLow = cTrim.toLowerCase();
+      const cBaseLow = cBase.toLowerCase();
+      if (
+        cTrimLow === cleanSourceLow ||
+        cTrimLow === baseNameLow ||
+        cBaseLow === baseNameLow
+      ) {
+        return true;
+      }
+      const cKey = normalizeModelMatchKey(cTrim);
+      if (cKey && (cKey === wantedKey || (wantedNameKey && cKey === wantedNameKey))) {
+        return true;
+      }
+      const cLoose = normalizeLooseLoraKey(cTrim);
+      if (cLoose && (cLoose === wantedLoose || (wantedNameLoose && cLoose === wantedNameLoose))) {
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
+export function mergeInlinePromptLorasIntoResolved(options: {
+  prompt: string;
+  resolvedLoras: Array<{ path: string; multiplier: number }>;
+  availableLoras: Array<SdCppAvailableLoraEntry | string>;
+  onMissingInlineLora?: (name: string) => void;
+}): {
+  cleanedPrompt: string;
+  mergedLoras: Array<{ path: string; multiplier: number }>;
+  unmatchedInlineLoras: string[];
+} {
+  const { cleanedPrompt, inlineLoras } = extractInlineLoraTagsFromPrompt(options.prompt);
+  if (inlineLoras.length === 0) {
+    return {
+      cleanedPrompt,
+      mergedLoras: [...options.resolvedLoras],
+      unmatchedInlineLoras: [],
+    };
+  }
+  const normalizedAvailable: SdCppAvailableLoraEntry[] = options.availableLoras
+    .map((item) =>
+      typeof item === 'string'
+        ? { path: item.trim(), displayPath: item.trim(), name: item.trim() }
+        : {
+            path: item.path.trim(),
+            displayPath: item.displayPath?.trim(),
+            name: item.name?.trim(),
+          }
+    )
+    .filter((entry) => Boolean(entry.path));
+
+  const merged = [...options.resolvedLoras];
+  const existingKeys = new Set<string>();
+  for (const item of merged) {
+    const p = item.path.trim().toLowerCase();
+    if (p) existingKeys.add(p);
+    const mk = normalizeModelMatchKey(item.path);
+    if (mk) existingKeys.add(mk);
+  }
+  const unmatchedInlineLoras: string[] = [];
+
+  for (const inline of inlineLoras) {
+    const matched = matchSdCppAvailableLoraEntry(normalizedAvailable, inline.name, inline.name);
+    if (!matched?.path) {
+      unmatchedInlineLoras.push(inline.name);
+      if (options.onMissingInlineLora) {
+        options.onMissingInlineLora(inline.name);
+      } else {
+        console.warn(`[SD] 프롬프트 인라인 LoRA를 가용 목록에서 찾을 수 없어 건너뜁니다: "${inline.name}"`);
+      }
+      continue;
+    }
+    const pathKey = matched.path.trim().toLowerCase();
+    const matchKey = normalizeModelMatchKey(matched.path);
+    if (existingKeys.has(pathKey) || (matchKey && existingKeys.has(matchKey))) {
+      continue;
+    }
+    existingKeys.add(pathKey);
+    if (matchKey) existingKeys.add(matchKey);
+    merged.push({ path: matched.path, multiplier: inline.weight });
+  }
+
+  return { cleanedPrompt, mergedLoras: merged, unmatchedInlineLoras };
+}
 
 function normalizeSdCppSampler(rawSampler?: string): string | undefined {
   const clean = (rawSampler || '').trim().toLowerCase();
@@ -3053,72 +3240,15 @@ async function buildSdCppLoraPayloadList(
   extraHeaders: Record<string, string> = {},
   preFetchedCaps?: Record<string, unknown> | null
 ): Promise<Array<{ path: string; multiplier: number }>> {
-  const serverEntries: Array<{ path: string; displayPath?: string; name?: string }> = [];
-  const seenEntryPaths = new Set<string>();
-  const addEntry = (pathVal?: unknown, displayVal?: unknown, nameVal?: unknown) => {
-    const p = typeof pathVal === 'string' ? pathVal.trim() : '';
-    const d = typeof displayVal === 'string' ? displayVal.trim() : '';
-    const n = typeof nameVal === 'string' ? nameVal.trim() : '';
-    if (!p && !d && !n) return;
-    const key = p || d || n;
-    if (seenEntryPaths.has(key)) return;
-    seenEntryPaths.add(key);
-    serverEntries.push({
-      path: p || d || n,
-      displayPath: d || undefined,
-      name: n || undefined,
-    });
-  };
-
-  let capsResponded = false;
   // GET /sdcpp/v1/capabilities refreshes runtime.lora_cache on disk and lists exact relative `path` IDs
   const capData = preFetchedCaps ?? (await fetchSdCppCapabilities(rootUrl, token, extraHeaders));
-  if (capData && typeof capData === 'object') {
-    capsResponded = true;
-    const rawAvailable = Array.isArray(capData.loras)
-      ? capData.loras
-      : Array.isArray(capData.available_loras)
-        ? capData.available_loras
-        : [];
-    for (const item of rawAvailable) {
-      if (typeof item === 'string') {
-        addEntry(item, item, item);
-      } else if (item && typeof item === 'object') {
-        const obj = item as Record<string, unknown>;
-        addEntry(obj.path, obj.display_path ?? obj.displayPath, obj.name);
-      }
-    }
-  }
+  const capsResponded = Boolean(capData && typeof capData === 'object');
+  const serverEntries = collectSdCppAvailableLoras(capData);
 
   return activeLoras.map((l) => {
     const rawSource = (l.filePath || l.name || '').trim();
     const baseName = rawSource.split(/[\\/]/).pop() || rawSource;
-    const wantedKey = normalizeModelMatchKey(rawSource);
-    const wantedLoose = normalizeLooseLoraKey(rawSource);
-    const wantedNameKey = normalizeModelMatchKey(l.name);
-    const wantedNameLoose = normalizeLooseLoraKey(l.name);
-
-    const matched = serverEntries.find((entry) => {
-      const candidates = [entry.path, entry.displayPath, entry.name].filter(
-        (v): v is string => Boolean(v && v.trim())
-      );
-      for (const c of candidates) {
-        const cTrim = c.trim();
-        const cBase = cTrim.split(/[\\/]/).pop() || cTrim;
-        if (cTrim === rawSource || cTrim === baseName || cBase === baseName) {
-          return true;
-        }
-        const cKey = normalizeModelMatchKey(cTrim);
-        if (cKey && (cKey === wantedKey || (wantedNameKey && cKey === wantedNameKey))) {
-          return true;
-        }
-        const cLoose = normalizeLooseLoraKey(cTrim);
-        if (cLoose && (cLoose === wantedLoose || (wantedNameLoose && cLoose === wantedNameLoose))) {
-          return true;
-        }
-      }
-      return false;
-    });
+    const matched = matchSdCppAvailableLoraEntry(serverEntries, rawSource, l.name);
 
     if (matched?.path) {
       return {
@@ -3403,12 +3533,13 @@ function isOpenClRuntimeError(msg: string, sdLogTail?: string): boolean {
   );
 }
 
-function buildSdCppImgGenPayload(options: {
+export function buildSdCppImgGenPayload(options: {
   settings: EngineSettings;
   params: GenerateImageParams;
   usedSeed: number;
   selectedModel: ReturnType<typeof getSelectedSdModelConfig>;
   resolvedLoras: Array<{ path: string; multiplier: number }>;
+  availableLoras?: Array<SdCppAvailableLoraEntry | string>;
   availRamMb?: number;
   totalRamMb?: number;
   serverReused?: boolean;
@@ -3420,6 +3551,7 @@ function buildSdCppImgGenPayload(options: {
     usedSeed,
     selectedModel,
     resolvedLoras,
+    availableLoras,
     availRamMb,
     totalRamMb,
     serverReused,
@@ -3428,9 +3560,16 @@ function buildSdCppImgGenPayload(options: {
   const sdStudio = resolveSdStudioSettings(settings.sdStudio);
   const showPreview = sdStudio.showDiffusionProcess ?? true;
 
-  const basePrompt = settings.imgPromptPrefix?.trim()
+  const rawPrompt = settings.imgPromptPrefix?.trim()
     ? combineImagePrompt(settings.imgPromptPrefix.trim(), params.prompt)
     : params.prompt.trim();
+  const inlineMerge = mergeInlinePromptLorasIntoResolved({
+    prompt: rawPrompt,
+    resolvedLoras,
+    availableLoras: availableLoras || [],
+  });
+  const basePrompt = inlineMerge.cleanedPrompt;
+  const effectiveResolvedLoras = inlineMerge.mergedLoras;
   const negPrompt = (params.negativePrompt ?? settings.imgNegativePrompt).trim();
   const { width, height } = alignSdDimensions(settings.imgWidth, settings.imgHeight, selectedModel);
   const steps = Math.max(1, Math.min(1000, Math.round(settings.imgSteps || 20)));
@@ -3505,8 +3644,8 @@ function buildSdCppImgGenPayload(options: {
     payload.clip_skip = Math.round(sdStudio.generationOptions.clipSkip);
   }
 
-  if (resolvedLoras.length > 0) {
-    payload.lora = [...resolvedLoras].sort((a, b) => a.path.localeCompare(b.path));
+  if (effectiveResolvedLoras.length > 0) {
+    payload.lora = [...effectiveResolvedLoras].sort((a, b) => a.path.localeCompare(b.path));
   }
 
   // Adaptive RAM-aware VAE tiling:
@@ -3545,7 +3684,7 @@ function buildSdCppImgGenPayload(options: {
       ? true
       : effectiveVaeMode === 'off'
         ? false
-        : pixels > autoTileAbovePixels;
+        : pixels > autoTileAbovePixels || Math.max(width, height) >= 1152;
   const vaeTilingParams: Record<string, unknown> = {
     enabled: vaeTilingEnabled,
   };
@@ -3619,13 +3758,19 @@ function buildSdCppImgGenPayload(options: {
     payload.hires = hiresObj;
   }
 
-  // Step cache (strict upstream keys)
+  // Step cache (strict upstream keys, normalized mode, cache_option, and low-step guard)
   const sc = sdStudio.stepCache;
-  if (sc.mode && sc.mode !== 'default' && SDCPP_SUPPORTED_CACHE_MODES.has(sc.mode)) {
-    payload.cache_mode = sc.mode;
-    if (sc.scmMask?.trim()) payload.scm_mask = sc.scmMask.trim();
-    if (sc.scmPolicy === 'dynamic') payload.scm_policy_dynamic = true;
-    else if (sc.scmPolicy === 'static') payload.scm_policy_dynamic = false;
+  const resolvedCache = resolveEffectiveSdStepCache(sc, steps);
+  if (
+    resolvedCache &&
+    SDCPP_SUPPORTED_CACHE_MODES.has(normalizeSdStepCacheMode(resolvedCache.cacheMode))
+  ) {
+    payload.cache_mode = resolvedCache.cacheMode;
+    if (resolvedCache.cacheOption) payload.cache_option = resolvedCache.cacheOption;
+    if (resolvedCache.scmMask) payload.scm_mask = resolvedCache.scmMask;
+    if (typeof resolvedCache.scmPolicyDynamic === 'boolean') {
+      payload.scm_policy_dynamic = resolvedCache.scmPolicyDynamic;
+    }
   }
 
   // Image inputs (img2img / ControlNet / IP-Adapter)
@@ -3845,6 +3990,7 @@ async function generateViaNativeSdCpp(options: {
   const activeLoras = getEffectiveActiveSdLoras(settings).filter(
     (l) => l.enabled !== false && Number.isFinite(l.weight) && l.weight !== 0
   );
+  const availableLoras = collectSdCppAvailableLoras(capabilities);
   const resolvedLoras =
     activeLoras.length > 0
       ? await buildSdCppLoraPayloadList(rootBase, activeLoras, token, extraHeaders, capabilities)
@@ -3871,6 +4017,7 @@ async function generateViaNativeSdCpp(options: {
     usedSeed,
     selectedModel,
     resolvedLoras,
+    availableLoras,
     availRamMb,
     totalRamMb,
     serverReused,
