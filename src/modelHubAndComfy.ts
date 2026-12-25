@@ -798,6 +798,7 @@ async function fetchNeodragonLiteRtRepoFiles(
 export async function searchHuggingFaceVideoModelsPage(options: {
   query: string;
   hfToken?: string;
+  hfMirrorBaseUrl?: string;
   limit?: number;
   sort?: HuggingFaceSortOption;
   cursor?: string | null;
@@ -807,6 +808,7 @@ export async function searchHuggingFaceVideoModelsPage(options: {
   const {
     query,
     hfToken,
+    hfMirrorBaseUrl,
     limit = 20,
     sort = 'downloads',
     cursor = null,
@@ -859,8 +861,12 @@ export async function searchHuggingFaceVideoModelsPage(options: {
   };
 
   if (rawQuery) {
-    const url = buildCoreVideoHfSearchUrl({ search: rawQuery, sort, limit: fetchLimit, cursor });
-    const res = await fetchCoreHfApiJson(url, hfToken, fetcher, signal);
+    const url = rewriteHuggingFaceMirrorUrl(
+      buildCoreVideoHfSearchUrl({ search: rawQuery, sort, limit: fetchLimit, cursor }),
+      hfMirrorBaseUrl
+    );
+    const safeToken = isTrustedHuggingFaceAuthHost(url, hfMirrorBaseUrl) ? hfToken : undefined;
+    const res = await fetchCoreHfApiJson(url, safeToken, fetcher, signal);
     const list = Array.isArray(res.data) ? (res.data as RawItem[]) : [];
     const nextCursor = extractHuggingFaceNextCursor(res.linkHeader ?? undefined);
     const lowerQ = rawQuery.toLowerCase();
@@ -882,11 +888,31 @@ export async function searchHuggingFaceVideoModelsPage(options: {
 
   const perCallLimit = Math.min(30, Math.max(limit, 12));
   const urls = [
-    ...CORE_VIDEO_PIPELINE_TAGS.map((tag) => buildCoreVideoHfSearchUrl({ pipelineTag: tag, sort, limit: perCallLimit })),
-    buildCoreVideoHfSearchUrl({ search: 'Wan2.2 GGUF', sort, limit: perCallLimit }),
-    buildCoreVideoHfSearchUrl({ search: 'Neo_Dragon', sort, limit: 8 }),
+    ...CORE_VIDEO_PIPELINE_TAGS.map((tag) =>
+      rewriteHuggingFaceMirrorUrl(
+        buildCoreVideoHfSearchUrl({ pipelineTag: tag, sort, limit: perCallLimit }),
+        hfMirrorBaseUrl
+      )
+    ),
+    rewriteHuggingFaceMirrorUrl(
+      buildCoreVideoHfSearchUrl({ search: 'Wan2.2 GGUF', sort, limit: perCallLimit }),
+      hfMirrorBaseUrl
+    ),
+    rewriteHuggingFaceMirrorUrl(
+      buildCoreVideoHfSearchUrl({ search: 'Neo_Dragon', sort, limit: 8 }),
+      hfMirrorBaseUrl
+    ),
   ];
-  const settled = await Promise.allSettled(urls.map((u) => fetchCoreHfApiJson(u, hfToken, fetcher, signal)));
+  const settled = await Promise.allSettled(
+    urls.map((u) =>
+      fetchCoreHfApiJson(
+        u,
+        isTrustedHuggingFaceAuthHost(u, hfMirrorBaseUrl) ? hfToken : undefined,
+        fetcher,
+        signal
+      )
+    )
+  );
   const byRepo = new Map<string, HuggingFaceRepoSearchItem>();
   let anySucceeded = false;
   for (const outcome of settled) {
@@ -937,6 +963,119 @@ export interface HubTokenVerificationResult {
   message: string;
 }
 
+export const DEFAULT_HF_BASE_URL = 'https://huggingface.co';
+
+export const HF_MIRROR_PRESETS: ReadonlyArray<{ label: string; value: string }> = [
+  { label: '기본 (huggingface.co)', value: '' },
+  { label: 'HF Mirror (hf-mirror.com)', value: 'https://hf-mirror.com' },
+];
+
+/**
+ * Validates and normalizes an optional HTTPS Hugging Face mirror base URL.
+ * Rejects non-HTTPS schemes, embedded credentials, and malformed URLs.
+ * Returns '' when empty or pointing at the default huggingface.co origin.
+ */
+export function normalizeHuggingFaceMirrorBaseUrl(mirrorBaseUrl?: string): string {
+  const raw = String(mirrorBaseUrl || '').trim();
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:') return '';
+    if (!parsed.hostname || parsed.username || parsed.password) return '';
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'huggingface.co' || host === 'www.huggingface.co') return '';
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath === '/' ? '' : cleanPath}`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Rewrites a huggingface.co URL to the configured HTTPS mirror origin while preserving
+ * path, query, and hash. Non-HuggingFace URLs or invalid/non-HTTPS mirrors are left unchanged.
+ */
+export function rewriteHuggingFaceMirrorUrl(
+  rawUrl: string,
+  mirrorBaseUrl?: string
+): string {
+  const cleanUrl = String(rawUrl || '').trim();
+  if (!cleanUrl) return rawUrl;
+  const normalizedMirror = normalizeHuggingFaceMirrorBaseUrl(mirrorBaseUrl);
+  if (!normalizedMirror) return rawUrl;
+  try {
+    const src = new URL(cleanUrl);
+    if (src.protocol !== 'https:' && src.protocol !== 'http:') return rawUrl;
+    const host = src.hostname.toLowerCase();
+    if (host !== 'huggingface.co' && host !== 'www.huggingface.co') {
+      return rawUrl;
+    }
+    const mirrorParsed = new URL(normalizedMirror);
+    const mirrorPathPrefix = mirrorParsed.pathname.replace(/\/+$/, '');
+    const srcPath = src.pathname.startsWith('/') ? src.pathname : `/${src.pathname}`;
+    return `${mirrorParsed.origin}${mirrorPathPrefix}${srcPath}${src.search}${src.hash}`;
+  } catch {
+    return rawUrl;
+  }
+}
+
+/**
+ * Security guard: Bearer tokens for Hugging Face may ONLY be attached to HTTPS URLs on
+ * huggingface.co (*.huggingface.co) or the exact HTTPS mirror host explicitly configured by the user.
+ */
+export function isTrustedHuggingFaceAuthHost(
+  rawUrl: string,
+  mirrorBaseUrl?: string
+): boolean {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'huggingface.co' || host.endsWith('.huggingface.co')) {
+      return true;
+    }
+    const normalizedMirror = normalizeHuggingFaceMirrorBaseUrl(mirrorBaseUrl);
+    if (!normalizedMirror) return false;
+    const mirrorHost = new URL(normalizedMirror).hostname.toLowerCase();
+    return Boolean(mirrorHost) && host === mirrorHost;
+  } catch {
+    return false;
+  }
+}
+
+export function isHuggingFaceNetworkErrorMessage(errOrMsg: unknown): boolean {
+  const text =
+    errOrMsg instanceof Error
+      ? errOrMsg.message
+      : typeof errOrMsg === 'string'
+        ? errOrMsg
+        : '';
+  if (!text) return false;
+  if (isGatedAccessErrorMessage(text)) return false;
+  if (/저장 공간이 부족|중간에 잘렸|텍스트 인코더 파일|GGUF|safetensors|취소/i.test(text)) {
+    return false;
+  }
+  return /timeout|timed out|시간 초과|failed to fetch|network|econnreset|econnrefused|enotfound|etimedout|socket|connect|eof|ssl|tls|unreachable|unknownhost|연결|네트워크/i.test(
+    text
+  );
+}
+
+export function appendHuggingFaceMirrorHint(
+  message: string,
+  isHuggingFace: boolean,
+  currentMirrorBaseUrl?: string
+): string {
+  const clean = String(message || '').trim();
+  if (!isHuggingFace || !clean) return clean;
+  if (clean.includes('미러')) return clean;
+  if (!isHuggingFaceNetworkErrorMessage(clean)) return clean;
+  const hasMirror = Boolean(normalizeHuggingFaceMirrorBaseUrl(currentMirrorBaseUrl));
+  const hint = hasMirror
+    ? '설정에서 다른 Hugging Face 미러 또는 기본 도메인(huggingface.co)으로 전환해 다시 시도해 보세요.'
+    : '네트워크 연결이 불안정하다면 설정에서 Hugging Face 미러(예: hf-mirror.com)로 전환해 다시 시도해 보세요.';
+  return `${clean} (${hint})`;
+}
+
 export function isGatedAccessErrorMessage(errOrMsg: unknown, httpStatus?: number): boolean {
   if (httpStatus === 401 || httpStatus === 403) return true;
   const text =
@@ -961,17 +1100,23 @@ export function formatHubBytesLabel(sizeBytes: number): string {
 }
 
 export async function verifyHuggingFaceToken(
-  hfToken: string
+  hfToken: string,
+  hfMirrorBaseUrl?: string
 ): Promise<HubTokenVerificationResult> {
   const clean = (hfToken || '').trim().replace(/^Bearer\s+/i, '').trim();
   if (!clean) {
     return { ok: false, message: '검증할 HuggingFace Access Token을 입력해 주세요.' };
   }
+  const targetUrl = rewriteHuggingFaceMirrorUrl(
+    'https://huggingface.co/api/whoami-v2',
+    hfMirrorBaseUrl
+  );
+  const safeToken = isTrustedHuggingFaceAuthHost(targetUrl, hfMirrorBaseUrl) ? clean : '';
   try {
     const res = await resolveRemoteOrJsonCall({
-      targetUrl: 'https://huggingface.co/api/whoami-v2',
+      targetUrl,
       method: 'GET',
-      token: clean,
+      token: safeToken,
       noCache: true,
       timeoutMs: 12000,
     });
@@ -1233,6 +1378,7 @@ function extractHuggingFaceNextCursor(linkHeader?: string): string | null {
 export async function searchHuggingFaceModelsPage(options: {
   query: string;
   hfToken?: string;
+  hfMirrorBaseUrl?: string;
   limit?: number;
   filter?: HuggingFaceSearchFilter;
   sort?: HuggingFaceSortOption;
@@ -1246,6 +1392,7 @@ export async function searchHuggingFaceModelsPage(options: {
   const {
     query,
     hfToken,
+    hfMirrorBaseUrl,
     limit = 20,
     filter = 'all',
     sort = 'downloads',
@@ -1306,11 +1453,14 @@ export async function searchHuggingFaceModelsPage(options: {
   if (cursor && cursor.trim()) {
     params.set('cursor', cursor.trim());
   }
-  const url = `https://huggingface.co/api/models?${params.toString()}`;
+  const url = rewriteHuggingFaceMirrorUrl(
+    `https://huggingface.co/api/models?${params.toString()}`,
+    hfMirrorBaseUrl
+  );
   const res = await resolveRemoteOrJsonCall({
     targetUrl: url,
     method: 'GET',
-    token: hfToken,
+    token: isTrustedHuggingFaceAuthHost(url, hfMirrorBaseUrl) ? hfToken : undefined,
     timeoutMs: 15000,
   });
   const list = Array.isArray(res.data) ? res.data : [];
@@ -1422,26 +1572,33 @@ export async function fetchHuggingFaceRepoFiles(
   filter: HuggingFaceSearchFilter = 'all',
   hintTags: string[] = [],
   fetcher?: typeof fetch,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  hfMirrorBaseUrl?: string
 ): Promise<HuggingFaceRepoFile[]> {
   if (isNeodragonLiteRtRepo(repoId)) {
     const neoFiles = await fetchNeodragonLiteRtRepoFiles(repoId, hfToken, fetcher, signal).catch(() => []);
     if (neoFiles.length > 0) {
-      return neoFiles;
+      return neoFiles.map((f) => ({
+        ...f,
+        downloadUrl: rewriteHuggingFaceMirrorUrl(f.downloadUrl, hfMirrorBaseUrl),
+      }));
     }
   }
   const effectiveFilter: HuggingFaceSearchFilter = filter === 'video' ? 'sd_dit' : filter;
   const effectiveHintTags =
     filter === 'video' ? Array.from(new Set([...hintTags, 'text-to-video', 'video'])) : hintTags;
   // Primary: /api/models/{repoId}?blobs=true (works on any default branch, includes file sizes & gated check)
-  const modelMetaUrl = `https://huggingface.co/api/models/${repoId}?blobs=true`;
+  const modelMetaUrl = rewriteHuggingFaceMirrorUrl(
+    `https://huggingface.co/api/models/${repoId}?blobs=true`,
+    hfMirrorBaseUrl
+  );
   let rawEntries: Array<{ path: string; size: number }> = [];
   let mergedTags: string[] = [...effectiveHintTags];
 
   const metaRes = await resolveRemoteOrJsonCall({
     targetUrl: modelMetaUrl,
     method: 'GET',
-    token: hfToken,
+    token: isTrustedHuggingFaceAuthHost(modelMetaUrl, hfMirrorBaseUrl) ? hfToken : undefined,
     timeoutMs: 15000,
   });
   const metaObj = (metaRes.data || {}) as {
@@ -1467,10 +1624,14 @@ export async function fetchHuggingFaceRepoFiles(
   // Fallback to /tree/main if siblings lacked byte sizes
   if (rawEntries.length === 0 || rawEntries.every((e) => e.size === 0)) {
     try {
+      const treeUrl = rewriteHuggingFaceMirrorUrl(
+        `https://huggingface.co/api/models/${repoId}/tree/main?recursive=true`,
+        hfMirrorBaseUrl
+      );
       const treeRes = await resolveRemoteOrJsonCall({
-        targetUrl: `https://huggingface.co/api/models/${repoId}/tree/main?recursive=true`,
+        targetUrl: treeUrl,
         method: 'GET',
-        token: hfToken,
+        token: isTrustedHuggingFaceAuthHost(treeUrl, hfMirrorBaseUrl) ? hfToken : undefined,
         timeoutMs: 15000,
       });
       const treeList = Array.isArray(treeRes.data) ? treeRes.data : [];
@@ -1536,10 +1697,13 @@ export async function fetchHuggingFaceRepoFiles(
       return {
         path: f.path,
         size: f.size || 0,
-        downloadUrl: `https://huggingface.co/${repoId}/resolve/main/${f.path
-          .split('/')
-          .map((seg) => encodeURIComponent(seg))
-          .join('/')}`,
+        downloadUrl: rewriteHuggingFaceMirrorUrl(
+          `https://huggingface.co/${repoId}/resolve/main/${f.path
+            .split('/')
+            .map((seg) => encodeURIComponent(seg))
+            .join('/')}`,
+          hfMirrorBaseUrl
+        ),
         targetRole: cls.targetRole,
         targetVault: cls.targetVault,
         sdCategory: cls.sdCategory,
@@ -2871,23 +3035,32 @@ export async function fetchCivitaiModelPageDetail(
 
 export async function fetchHuggingFaceModelPageDetail(
   repoId: string,
-  hfToken?: string
+  hfToken?: string,
+  hfMirrorBaseUrl?: string
 ): Promise<HuggingFaceModelPageDetail> {
   const cleanRepo = (repoId || '').trim();
   const cached = hfModelDetailCache.get(cleanRepo);
   if (cached) return cached;
 
+  const metaUrl = rewriteHuggingFaceMirrorUrl(
+    `https://huggingface.co/api/models/${cleanRepo}`,
+    hfMirrorBaseUrl
+  );
+  const readmeUrl = rewriteHuggingFaceMirrorUrl(
+    `https://huggingface.co/${cleanRepo}/raw/main/README.md`,
+    hfMirrorBaseUrl
+  );
   const [metaRes, readmeRes] = await Promise.all([
     resolveRemoteOrJsonCall({
-      targetUrl: `https://huggingface.co/api/models/${cleanRepo}`,
+      targetUrl: metaUrl,
       method: 'GET',
-      token: hfToken,
+      token: isTrustedHuggingFaceAuthHost(metaUrl, hfMirrorBaseUrl) ? hfToken : undefined,
       timeoutMs: 15000,
     }),
     resolveRemoteOrJsonCall({
-      targetUrl: `https://huggingface.co/${cleanRepo}/raw/main/README.md`,
+      targetUrl: readmeUrl,
       method: 'GET',
-      token: hfToken,
+      token: isTrustedHuggingFaceAuthHost(readmeUrl, hfMirrorBaseUrl) ? hfToken : undefined,
       extraHeaders: { Accept: 'text/plain, text/markdown, */*' },
       timeoutMs: 15000,
     }).catch(() => null),

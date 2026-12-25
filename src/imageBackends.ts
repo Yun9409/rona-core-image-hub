@@ -24,6 +24,7 @@ import {
   isSdVaultModelPath,
   normalizeModelMatchKey,
   normalizeSdStepCacheMode,
+  normalizeSdTaeDecodeMode,
   normalizeSdWeightType,
   resolveEffectiveSdSettingsForModel,
   resolveEffectiveSdStepCache,
@@ -128,6 +129,22 @@ export interface GenerateImageParams {
   }) => void;
 }
 
+export interface ImmutableImageGenerationSnapshot {
+  readonly prompt: string;
+  readonly negativePrompt: string;
+  readonly seed: number;
+  readonly steps: number;
+  readonly cfgScale: number;
+  readonly sampler: string;
+  readonly scheduler: string;
+  readonly effectiveCacheMode: string;
+  readonly backend: ImageBackendMode;
+  readonly model: string;
+  readonly width: number;
+  readonly height: number;
+  readonly capturedAt: string;
+}
+
 export interface GenerateImageResult {
   dataUrl: string;
   seed: number;
@@ -140,6 +157,74 @@ export interface GenerateImageResult {
   height?: number;
   fileSize?: number;
   mimeType?: string;
+  flatDecodeDetected?: boolean;
+  readonly generationSnapshot?: ImmutableImageGenerationSnapshot;
+}
+
+export function captureImageGenerationSnapshot(
+  settings: EngineSettings,
+  params: Pick<GenerateImageParams, 'prompt' | 'negativePrompt' | 'promptOnly'>,
+  resolvedSeed?: number
+): ImmutableImageGenerationSnapshot {
+  const effectiveSettings =
+    settings.imageBackend === 'sd' ? resolveEffectiveSdSettingsForModel(settings) : settings;
+  const sdStudio = resolveSdStudioSettings(effectiveSettings.sdStudio);
+  const selectedModel =
+    effectiveSettings.imageBackend === 'sd'
+      ? getSelectedSdModelConfig(effectiveSettings)
+      : null;
+  const rawPrompt = String(params.prompt || '').trim();
+  const effectivePrompt =
+    !params.promptOnly && effectiveSettings.imgPromptPrefix?.trim()
+      ? combineImagePrompt(effectiveSettings.imgPromptPrefix.trim(), rawPrompt)
+      : rawPrompt;
+  const negativePrompt = String(
+    params.negativePrompt ?? effectiveSettings.imgNegativePrompt ?? ''
+  ).trim();
+  const steps = Math.max(1, Math.min(1000, Math.round(Number(effectiveSettings.imgSteps) || 20)));
+  const cfgScale = Number.isFinite(effectiveSettings.imgCfgScale)
+    ? effectiveSettings.imgCfgScale
+    : 7;
+  const sampler = String(effectiveSettings.imgSampler || 'default').trim() || 'default';
+  const scheduler = String(effectiveSettings.imgScheduler || 'default').trim() || 'default';
+  const seed =
+    typeof resolvedSeed === 'number' && Number.isFinite(resolvedSeed)
+      ? Math.trunc(resolvedSeed)
+      : Number.isFinite(effectiveSettings.imgSeed)
+        ? Math.trunc(effectiveSettings.imgSeed)
+        : -1;
+  const resolvedCache =
+    effectiveSettings.imageBackend === 'sd'
+      ? resolveEffectiveSdStepCache(sdStudio.stepCache, steps)
+      : null;
+  const effectiveCacheMode = resolvedCache ? resolvedCache.cacheMode : 'none';
+  const model =
+    effectiveSettings.imageBackend === 'sd'
+      ? selectedModel?.name || effectiveSettings.sdModelName?.trim() || '로컬 이미지 (SD)'
+      : effectiveSettings.imageBackend === 'openrouter'
+        ? effectiveSettings.openRouterImageModel || 'openrouter'
+        : effectiveSettings.imageBackend === 'novelai'
+          ? effectiveSettings.novelAiModel || 'novelai'
+          : effectiveSettings.imageBackend === 'forge'
+            ? effectiveSettings.forgeModelName || 'forge'
+            : effectiveSettings.imageBackend === 'comfyui'
+              ? effectiveSettings.comfyModelName || 'comfyui'
+              : effectiveSettings.customImageApiModel || 'custom_api';
+  return Object.freeze({
+    prompt: effectivePrompt,
+    negativePrompt,
+    seed,
+    steps,
+    cfgScale,
+    sampler,
+    scheduler,
+    effectiveCacheMode,
+    backend: effectiveSettings.imageBackend,
+    model,
+    width: Math.max(64, Math.round(Number(effectiveSettings.imgWidth) || 512)),
+    height: Math.max(64, Math.round(Number(effectiveSettings.imgHeight) || 512)),
+    capturedAt: new Date().toISOString(),
+  });
 }
 
 export interface ImageBackendProbeResult {
@@ -3433,6 +3518,7 @@ async function ensureEmbeddedLocalSdServer(
     uncondDiffusionModelPath: uncondDiffusionModelPath || undefined,
     vaePath: vaePath || undefined,
     taePath: taePath || undefined,
+    taeDecodeMode: taePath ? normalizeSdTaeDecodeMode(selectedModel?.taeDecodeMode) : undefined,
     clipLPath: clipLPath || undefined,
     clipGPath: clipGPath || undefined,
     t5xxlPath: t5xxlPath || undefined,
@@ -4289,6 +4375,7 @@ async function generateViaNativeSdCpp(options: {
         fileSize?: number;
         thumbnailDataUrl?: string;
         generationInfo?: string;
+        flatDecodeDetected?: boolean;
         progress?: {
           stage?: string;
           detail?: string;
@@ -4465,6 +4552,7 @@ async function generateViaNativeSdCpp(options: {
             model: selectedModel?.name || settings.sdModelName.trim() || '로컬 이미지 (SD)',
             backend: 'sd',
             timingSummary,
+            ...(job.flatDecodeDetected ? { flatDecodeDetected: true } : {}),
           };
         }
         const mime = detectImageMimeFromBase64(b64);
@@ -4474,6 +4562,7 @@ async function generateViaNativeSdCpp(options: {
           model: selectedModel?.name || settings.sdModelName.trim() || '로컬 이미지 (SD)',
           backend: 'sd',
           timingSummary,
+          ...(job.flatDecodeDetected ? { flatDecodeDetected: true } : {}),
         };
       }
 
@@ -5742,6 +5831,40 @@ export async function fetchSdBackendCatalog(settings: EngineSettings): Promise<{
   return { models, loras, upscalers, samplers, schedulers };
 }
 
+function cloneSettingsForGenerationSnapshot(settings: EngineSettings): EngineSettings {
+  const studio = settings.sdStudio ? resolveSdStudioSettings(settings.sdStudio) : undefined;
+  return {
+    ...settings,
+    activeLoras: Array.isArray(settings.activeLoras)
+      ? settings.activeLoras.map((l) => ({ ...l }))
+      : [],
+    ...(studio
+      ? {
+          sdStudio: {
+            ...studio,
+            models: studio.models.map((m) => ({
+              ...m,
+              tags: [...(m.tags || [])],
+              runtimeTags: [...(m.runtimeTags || [])],
+              pinnedLoras: Array.isArray(m.pinnedLoras)
+                ? m.pinnedLoras.map((l) => ({ ...l }))
+                : undefined,
+            })),
+            stepCache: { ...studio.stepCache },
+            vaeTiling: { ...studio.vaeTiling },
+            hiresFix: { ...studio.hiresFix },
+            generationOptions: { ...studio.generationOptions },
+            advancedSampling: { ...studio.advancedSampling },
+            slg: { ...studio.slg },
+            controlNet: { ...studio.controlNet },
+            photoMaker: { ...studio.photoMaker },
+            pulid: { ...studio.pulid },
+          },
+        }
+      : {}),
+  };
+}
+
 /**
  * Unified Image Generation Dispatcher across all 7 active backends
  */
@@ -5753,89 +5876,146 @@ export async function generateStudioImage(
     throw new Error('생성할 이미지 프롬프트를 입력해 주세요.');
   }
 
+  // Capture an immutable snapshot of settings & params at entry so concurrent UI edits cannot pollute metadata.
+  const clonedSettings = cloneSettingsForGenerationSnapshot(settings);
+  const frozenParams: GenerateImageParams = {
+    ...params,
+    prompt: String(params.prompt || ''),
+    ...(params.negativePrompt !== undefined
+      ? { negativePrompt: String(params.negativePrompt) }
+      : {}),
+  };
+  const resolvedSdSettings =
+    clonedSettings.imageBackend === 'sd'
+      ? resolveEffectiveSdSettingsForModel(clonedSettings)
+      : clonedSettings;
+  const entrySnapshot = captureImageGenerationSnapshot(resolvedSdSettings, frozenParams);
+
   const extraHeaders =
-    settings.imageBackend === 'custom_api'
-      ? parseExtraHeadersJson(settings.customImageExtraHeadersJson)
+    clonedSettings.imageBackend === 'custom_api'
+      ? parseExtraHeadersJson(clonedSettings.customImageExtraHeadersJson)
       : {};
 
-  switch (settings.imageBackend) {
+  let rawResult: GenerateImageResult;
+  switch (clonedSettings.imageBackend) {
     case 'sd':
-      return generateViaLanaLocalSd(resolveEffectiveSdSettingsForModel(settings), params);
+      rawResult = await generateViaLanaLocalSd(resolvedSdSettings, frozenParams);
+      break;
 
     case 'openrouter': {
-      const effectiveToken = getEffectiveImageToken(settings, 'openrouter');
-      return generateViaChatMultimodal(
-        settings.openRouterImageBaseUrl || 'https://openrouter.ai/api/v1',
-        settings.openRouterImageModel || 'google/gemini-nano-banana-2.1',
+      const effectiveToken = getEffectiveImageToken(clonedSettings, 'openrouter');
+      rawResult = await generateViaChatMultimodal(
+        clonedSettings.openRouterImageBaseUrl || 'https://openrouter.ai/api/v1',
+        clonedSettings.openRouterImageModel || 'google/gemini-nano-banana-2.1',
         effectiveToken,
         extraHeaders,
-        settings,
-        params,
+        clonedSettings,
+        frozenParams,
         'openrouter'
       );
+      break;
     }
 
     case 'novelai':
-      return generateViaNovelAi(settings, params);
+      rawResult = await generateViaNovelAi(clonedSettings, frozenParams);
+      break;
 
     case 'forge':
-      return generateViaSdApi(
-        settings.forgeBaseUrl || 'http://127.0.0.1:7860',
-        settings,
-        params,
+      rawResult = await generateViaSdApi(
+        clonedSettings.forgeBaseUrl || 'http://127.0.0.1:7860',
+        clonedSettings,
+        frozenParams,
         'forge',
-        getEffectiveImageToken(settings, 'forge'),
+        getEffectiveImageToken(clonedSettings, 'forge'),
         extraHeaders
       );
+      break;
 
     case 'comfyui':
-      return generateViaComfyUi(settings, params);
+      rawResult = await generateViaComfyUi(clonedSettings, frozenParams);
+      break;
 
     case 'custom_api': {
-      const effectiveToken = getEffectiveImageToken(settings, 'custom_api');
-      const proto = settings.customImageApiProtocol || 'openai_images';
+      const effectiveToken = getEffectiveImageToken(clonedSettings, 'custom_api');
+      const proto = clonedSettings.customImageApiProtocol || 'openai_images';
       if (proto === 'chat_multimodal') {
-        return generateViaChatMultimodal(
-          settings.customImageApiUrl,
-          settings.customImageApiModel,
+        rawResult = await generateViaChatMultimodal(
+          clonedSettings.customImageApiUrl,
+          clonedSettings.customImageApiModel,
           effectiveToken,
           extraHeaders,
-          settings,
-          params,
+          clonedSettings,
+          frozenParams,
           'custom_api'
         );
-      }
-      if (proto === 'sdapi') {
-        return generateViaSdApi(
-          settings.customImageApiUrl,
-          settings,
-          params,
+      } else if (proto === 'sdapi') {
+        rawResult = await generateViaSdApi(
+          clonedSettings.customImageApiUrl,
+          clonedSettings,
+          frozenParams,
           'custom_api',
           effectiveToken,
           extraHeaders
         );
-      }
-      if (proto === 'gemini_rest') {
-        return generateViaGeminiRest(
-          settings.customImageApiUrl,
-          settings.customImageApiModel,
+      } else if (proto === 'gemini_rest') {
+        rawResult = await generateViaGeminiRest(
+          clonedSettings.customImageApiUrl,
+          clonedSettings.customImageApiModel,
           effectiveToken,
           extraHeaders,
-          settings,
-          params
+          clonedSettings,
+          frozenParams
+        );
+      } else {
+        rawResult = await generateViaOpenAiImages(
+          clonedSettings.customImageApiUrl,
+          clonedSettings.customImageApiModel,
+          effectiveToken,
+          extraHeaders,
+          clonedSettings,
+          frozenParams,
+          'custom_api'
         );
       }
-      return generateViaOpenAiImages(
-        settings.customImageApiUrl,
-        settings.customImageApiModel,
-        effectiveToken,
-        extraHeaders,
-        settings,
-        params,
-        'custom_api'
-      );
+      break;
     }
   }
+
+  const finalSnapshot: ImmutableImageGenerationSnapshot = Object.freeze({
+    ...entrySnapshot,
+    seed:
+      typeof rawResult.seed === 'number' && Number.isFinite(rawResult.seed)
+        ? Math.trunc(rawResult.seed)
+        : entrySnapshot.seed,
+    model: rawResult.model || entrySnapshot.model,
+    backend: rawResult.backend || entrySnapshot.backend,
+    width:
+      typeof rawResult.width === 'number' && rawResult.width > 0
+        ? rawResult.width
+        : entrySnapshot.width,
+    height:
+      typeof rawResult.height === 'number' && rawResult.height > 0
+        ? rawResult.height
+        : entrySnapshot.height,
+  });
+
+  if (rawResult.flatDecodeDetected && typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('kora:sd-flat-decode-warning', {
+        detail: {
+          message:
+            '단색(빈 화면) 출력이 감지되었습니다. 모델 정밀도·VAE 또는 CFG 설정을 확인해 주세요.',
+          model: finalSnapshot.model,
+          seed: finalSnapshot.seed,
+        },
+      })
+    );
+  }
+
+  return {
+    ...rawResult,
+    generationSnapshot: finalSnapshot,
+  };
 }
 
 /**
@@ -6631,6 +6811,7 @@ export interface SdStudioCompletionEvent {
   timingSummary: string;
   totalElapsedSec?: number;
   createdAt: string;
+  flatDecodeDetected?: boolean;
 }
 
 export interface SdStudioGenerationSnapshot {
@@ -6645,6 +6826,7 @@ export interface SdStudioGenerationSnapshot {
   resultSeed: number | null;
   resultModelName: string;
   resultTimingSummary: string;
+  resultFlatDecodeWarning?: boolean;
   initImageDataUrl: string;
   controlNetImageDataUrl: string;
   ipAdapterImageDataUrl: string;
@@ -6822,6 +7004,15 @@ export async function startSdStudioGeneration(
   sdGenAbortController = controller;
   let latestDiagSummary = input.initialDiagSummary || '';
   const startedAt = Date.now();
+  const capturedInput = Object.freeze({
+    prompt: String(input.prompt || ''),
+    negativePrompt: String(input.negativePrompt || ''),
+    steps: input.steps,
+    cfgScale: input.cfgScale,
+    sampler: String(input.sampler || ''),
+    selectedModelName: input.selectedModelName ? String(input.selectedModelName) : '',
+    showDiffusionProcess: Boolean(input.showDiffusionProcess),
+  });
 
   emitSdGenSnapshot({
     generating: true,
@@ -6831,9 +7022,10 @@ export async function startSdStudioGeneration(
     totalElapsedSec: null,
     error: null,
     resultTimingSummary: '',
+    resultFlatDecodeWarning: false,
     progress: {
       step: 0,
-      totalSteps: input.steps,
+      totalSteps: capturedInput.steps,
       percent: 0,
       phase: 'SD 요청 준비 중...',
       diagSummary: latestDiagSummary || undefined,
@@ -6842,7 +7034,7 @@ export async function startSdStudioGeneration(
 
   // Use `sd` backend for generation inside SdStudioView without clobbering user's global choice
   const sdRunSettings: EngineSettings = {
-    ...input.settings,
+    ...cloneSettingsForGenerationSnapshot(input.settings),
     imageBackend: 'sd',
   };
 
@@ -6851,8 +7043,8 @@ export async function startSdStudioGeneration(
       sdRunSettings,
       () =>
         generateStudioImage(sdRunSettings, {
-          prompt: input.prompt,
-          negativePrompt: input.negativePrompt,
+          prompt: capturedInput.prompt,
+          negativePrompt: capturedInput.negativePrompt,
           initImageDataUrl: sdGenSnapshot.initImageDataUrl || undefined,
           sdControlNetImageDataUrl: sdGenSnapshot.controlNetImageDataUrl || undefined,
           sdIpAdapterImageDataUrl: sdGenSnapshot.ipAdapterImageDataUrl || undefined,
@@ -6869,7 +7061,7 @@ export async function startSdStudioGeneration(
                 fallbackReason: prog.fallbackReason || prev?.fallbackReason,
                 diagSummary: prog.diagSummary || prev?.diagSummary,
                 timingSummary: prog.timingSummary || prev?.timingSummary,
-                previewDataUrl: input.showDiffusionProcess
+                previewDataUrl: capturedInput.showDiffusionProcess
                   ? prog.previewDataUrl || prev?.previewDataUrl
                   : undefined,
                 lastLog: prog.lastLog || prev?.lastLog,
@@ -6878,7 +7070,7 @@ export async function startSdStudioGeneration(
             });
           },
           onSdModelConverted: ({ modelId, field, convertedPath, weightType }) => {
-            const liveSettings = sdGenCallbacks?.getSettings() || input.settings;
+            const liveSettings = sdGenCallbacks?.getSettings() || sdRunSettings;
             const liveStudio = resolveSdStudioSettings(liveSettings.sdStudio);
             const targetField = field === 'checkpointPath' ? 'checkpointPath' : 'diffusionModelPath';
             const nextModels = liveStudio.models.map((m) =>
@@ -6915,15 +7107,17 @@ export async function startSdStudioGeneration(
 
     const finishedAt = Date.now();
     const totalElapsedSec = Math.max(0, (finishedAt - startedAt) / 1000);
-    const resolvedModelName = input.selectedModelName || res.model;
+    const metaSnap = res.generationSnapshot;
+    const resolvedModelName = capturedInput.selectedModelName || metaSnap?.model || res.model;
     const createdAt = new Date().toISOString();
     emitSdGenSnapshot({
       finishedAt,
       totalElapsedSec,
       resultImageUrl: res.dataUrl,
-      resultSeed: res.seed,
+      resultSeed: metaSnap?.seed ?? res.seed,
       resultModelName: resolvedModelName,
       resultTimingSummary: res.timingSummary || '',
+      resultFlatDecodeWarning: Boolean(res.flatDecodeDetected),
     });
 
     const dims =
@@ -6938,16 +7132,20 @@ export async function startSdStudioGeneration(
       ...(res.fileSize ? { fileSize: res.fileSize } : {}),
       ...(res.mimeType ? { mimeType: res.mimeType } : {}),
       mediaType: 'image',
-      prompt: input.prompt,
-      negativePrompt: input.negativePrompt,
+      prompt: metaSnap?.prompt || capturedInput.prompt,
+      negativePrompt: metaSnap?.negativePrompt ?? capturedInput.negativePrompt,
       width: dims.width,
       height: dims.height,
-      steps: input.steps,
-      cfgScale: input.cfgScale,
-      sampler: input.sampler,
-      seed: res.seed,
+      steps: metaSnap?.steps ?? capturedInput.steps,
+      cfgScale: metaSnap?.cfgScale ?? capturedInput.cfgScale,
+      sampler: metaSnap?.sampler || capturedInput.sampler,
+      ...(metaSnap?.scheduler ? { scheduler: metaSnap.scheduler } : {}),
+      ...(metaSnap?.effectiveCacheMode && metaSnap.effectiveCacheMode !== 'none'
+        ? { stepCacheMode: metaSnap.effectiveCacheMode }
+        : {}),
+      seed: metaSnap?.seed ?? res.seed,
       model: resolvedModelName,
-      backend: 'sd',
+      backend: metaSnap?.backend || res.backend || 'sd',
       source: 'webui',
       createdAt,
     };
@@ -6960,11 +7158,12 @@ export async function startSdStudioGeneration(
     sdGenCallbacks?.onCompletedToast?.({
       id: galleryItem.id,
       dataUrl: res.dataUrl,
-      seed: res.seed,
+      seed: galleryItem.seed,
       modelName: resolvedModelName,
       timingSummary: res.timingSummary || '',
       totalElapsedSec,
       createdAt,
+      ...(res.flatDecodeDetected ? { flatDecodeDetected: true } : {}),
     });
   } catch (err) {
     const finishedAt = Date.now();

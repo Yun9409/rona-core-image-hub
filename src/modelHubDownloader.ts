@@ -9,9 +9,13 @@ import type {
   SdModelConfig,
 } from './types/studio';
 import {
+  appendHuggingFaceMirrorHint,
   classifyHuggingFaceFile,
   fetchCivitaiModelVersionDetail,
   isGatedAccessErrorMessage,
+  isTrustedHuggingFaceAuthHost,
+  normalizeHuggingFaceMirrorBaseUrl,
+  rewriteHuggingFaceMirrorUrl,
   type HubDownloadItem,
   type HubTargetRole,
 } from './modelHubAndComfy';
@@ -294,15 +298,20 @@ export function resolveEffectiveHubItemTarget(item: HubDownloadItem): {
 
 function inferProviderForUrl(
   url: string,
-  fallbackSource?: HubDownloadItem['source']
+  fallbackSource?: HubDownloadItem['source'],
+  hfMirrorBaseUrl?: string
 ): 'huggingface' | 'civitai' | '' {
   try {
-    const host = new URL(url).hostname.toLowerCase();
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
     if (host === 'huggingface.co' || host.endsWith('.huggingface.co')) {
       return 'huggingface';
     }
     if (host === 'civitai.com' || host.endsWith('.civitai.com')) {
       return 'civitai';
+    }
+    if (isTrustedHuggingFaceAuthHost(url, hfMirrorBaseUrl)) {
+      return 'huggingface';
     }
     return '';
   } catch {
@@ -1000,19 +1009,26 @@ async function pollNativeStatusOnce(): Promise<void> {
 
     if (st.status === 'error') {
       const failedItem = snapshot.activeItem;
+      const curMirror = storeBindings?.getSettings()?.hfMirrorBaseUrl;
       const gated = isGatedAccessErrorMessage(st.error, st.httpStatus);
       const provider = failedItem
-        ? inferProviderForUrl(failedItem.downloadUrl, failedItem.source)
+        ? inferProviderForUrl(failedItem.downloadUrl, failedItem.source, curMirror)
         : undefined;
       saveActiveMeta(null);
       if (snapshot.activeItem || !snapshot.error) {
+        const baseMsg = st.error || '다운로드 중 오류가 발생했습니다.';
+        const enrichedMsg = gated
+          ? '접근 토큰이 필요한 모델입니다. 설정에서 토큰을 입력하거나 라이선스 동의를 확인해 주세요.'
+          : appendHuggingFaceMirrorHint(
+              baseMsg,
+              provider === 'huggingface' || failedItem?.source === 'huggingface',
+              curMirror
+            );
         emitChange({
           activeItem: null,
           nativeStatus: st,
           error: {
-            message: gated
-              ? '접근 토큰이 필요한 모델입니다. 설정에서 토큰을 입력하거나 라이선스 동의를 확인해 주세요.'
-              : st.error || '다운로드 중 오류가 발생했습니다.',
+            message: enrichedMsg,
             isGated: gated,
             provider: provider || undefined,
             itemName: failedItem?.name || st.fileName,
@@ -1058,17 +1074,22 @@ async function startImmediateNativeDownload(item: HubDownloadItem): Promise<void
   if (!storeBindings) return;
   const settings = storeBindings.getSettings();
   const target = resolveEffectiveHubItemTarget(item);
-  const provider = inferProviderForUrl(item.downloadUrl, item.source);
-  // Strict token isolation: HF requests ONLY get hfToken; Civitai requests ONLY get civitaiToken
+  const hfMirrorBaseUrl = normalizeHuggingFaceMirrorBaseUrl(settings.hfMirrorBaseUrl);
+  const effectiveDownloadUrl = rewriteHuggingFaceMirrorUrl(item.downloadUrl, hfMirrorBaseUrl);
+  const provider = inferProviderForUrl(effectiveDownloadUrl, item.source, hfMirrorBaseUrl);
+  // Strict token isolation: HF requests ONLY get hfToken on trusted HTTPS HF/mirror host; Civitai requests ONLY get civitaiToken
   const authToken =
     provider === 'huggingface'
-      ? (settings.hfToken || '').trim()
+      ? isTrustedHuggingFaceAuthHost(effectiveDownloadUrl, hfMirrorBaseUrl)
+        ? (settings.hfToken || '').trim()
+        : ''
       : provider === 'civitai'
         ? (settings.civitaiToken || '').trim()
         : '';
 
   const enrichedItem: HubDownloadItem = {
     ...item,
+    downloadUrl: effectiveDownloadUrl,
     targetRole: target.targetRole,
     targetVault: target.targetVault,
     sdCategory: target.sdCategory,
@@ -1089,6 +1110,7 @@ async function startImmediateNativeDownload(item: HubDownloadItem): Promise<void
       subdir: target.subdir,
       authToken,
       authProvider: provider,
+      ...(hfMirrorBaseUrl ? { hfMirrorBaseUrl } : {}),
       targetVault: target.targetVault,
       sdCategory: target.sdCategory,
       metaJson: JSON.stringify(enrichedItem),
@@ -1104,7 +1126,11 @@ async function startImmediateNativeDownload(item: HubDownloadItem): Promise<void
       error: {
         message: gated
           ? '접근 토큰이 필요한 모델입니다. 설정에서 토큰을 입력하거나 라이선스 동의를 확인해 주세요.'
-          : msg,
+          : appendHuggingFaceMirrorHint(
+              msg,
+              provider === 'huggingface' || item.source === 'huggingface',
+              hfMirrorBaseUrl
+            ),
         isGated: gated,
         provider: provider || undefined,
         itemName: item.name,
@@ -1147,8 +1173,9 @@ export async function enqueueOrStartHubDownload(item: HubDownloadItem): Promise<
       );
     }
     if (typeof document !== 'undefined') {
+      const mirrorBase = storeBindings?.getSettings()?.hfMirrorBaseUrl;
       const a = document.createElement('a');
-      a.href = item.downloadUrl;
+      a.href = rewriteHuggingFaceMirrorUrl(item.downloadUrl, mirrorBase);
       a.download = item.fileName;
       a.rel = 'noopener noreferrer';
       a.target = '_blank';

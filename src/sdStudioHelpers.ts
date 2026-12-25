@@ -15,6 +15,7 @@ import type {
   SdSharedStoragePaths,
   SdStepCacheConfig,
   SdStudioSettings,
+  SdTaeDecodeMode,
   SdTriState,
 } from './types/studio';
 import { resolveGalleryPosterUrl } from './imageGalleryIdb';
@@ -628,6 +629,11 @@ export const SD_LORA_APPLY_MODES: Array<'default' | 'auto' | 'immediately' | 'at
   'at_runtime',
 ];
 
+export function normalizeSdTaeDecodeMode(raw?: string): SdTaeDecodeMode {
+  const clean = String(raw || '').trim().toLowerCase();
+  return clean === 'fast_decode' ? 'fast_decode' : 'preview_only';
+}
+
 export const SD_HIRES_UPSCALERS: string[] = [
   'default',
   'latent',
@@ -961,6 +967,7 @@ export interface HubComponentAsset extends SdCandidateFile {
 
 export type SdEncoderVaeField =
   | 'vaePath'
+  | 'taePath'
   | 'llmPath'
   | 'clipLPath'
   | 'clipGPath'
@@ -971,7 +978,6 @@ export type SdEncoderVaeField =
 
 export type SdComponentSlotField =
   | SdEncoderVaeField
-  | 'taePath'
   | 'controlNetPath'
   | 'ipAdapterPath'
   | 'photoMakerPath'
@@ -1317,6 +1323,7 @@ export function detectSdModelFamily(
 
 type SdModelFamilyHintWithVision = {
   vae: RegExp[];
+  tae?: RegExp[];
   clipL?: RegExp[];
   clipG?: RegExp[];
   t5xxl?: RegExp[];
@@ -1327,12 +1334,15 @@ type SdModelFamilyHintWithVision = {
   foreign: RegExp;
 };
 
+const TAE_FILENAME_RE = /(?:^|[\\/._-])(taesd|taef\d|taew\d|taeqi\d|tae(?:[._-]|$)|tiny[-_ .]?klein)/i;
+
 const FAMILY_HINTS: Record<
   SdDitArch | SdCheckpointArch,
   SdModelFamilyHintWithVision
 > = {
   moss: {
     vae: [/flux[-_ .]?2[-_ .]?(ae|vae)/i, /moss.*vae/i, /(^|[/_-])ae\.(safetensors|sft|gguf)$/i, /flux.*(ae|vae)/i],
+    tae: [/tiny[-_ .]?klein[-_ .]?3/i, /taef[-_ .]?2/i, /taef[-_ .]?1/i],
     llm: [/qwen[-_ .]?3[._-]?5.*\.gguf$/i, /qwen[-_ .]?3[._-]?5/i, /moss.*llm/i, /qwen.*(9b|4b|7b|8b|3b|vl|instruct).*\.gguf$/i, /qwen.*\.gguf$/i],
     tokenizer: [/tokenizer.*qwen.*3[._-]?5.*\.json$/i, /qwen.*3[._-]?5.*tokenizer.*\.json$/i, /moss.*tokenizer.*\.json$/i, /tokenizer.*\.json$/i, /\.json$/i],
     llmVision: [/mmproj.*qwen.*3[._-]?5/i, /qwen.*3[._-]?5.*mmproj/i, /mmproj.*qwen/i, /qwen.*mmproj/i, /moss.*vision/i],
@@ -1340,11 +1350,13 @@ const FAMILY_HINTS: Record<
   },
   anima_qwen: {
     vae: [/qwen[-_ .]?image[-_ .]?vae/i, /qwen.*vae/i, /anima.*vae/i, /wan.*vae/i],
+    tae: [/taeqi[-_ .]?2[._-]?1/i, /taew[-_ .]?2[._-]?1/i],
     llm: [/qwen[-_ .]?3[-_ .]?0?\.?6b/i, /qwen[-_ .]?2\.?5[-_ .]?vl/i, /qwen[-_ .]?3(?![._-]?5)/i, /qwen.*(0\.?6b|2\.5|vl|base|instruct)/i, /qwen.*\.(gguf|safetensors)$/i],
     foreign: /\b(flux|sd3|sd15|sdxl|clip_g|t5xxl)\b/i,
   },
   flux: {
     vae: [/flux[-_ .]?2[-_ .]?(ae|vae)/i, /(^|[/_-])ae\.(safetensors|sft|gguf)$/i, /flux[-_ .]?1?[-_ .]?(ae|vae)/i],
+    tae: [/tiny[-_ .]?klein[-_ .]?3/i, /taef[-_ .]?2/i, /taef[-_ .]?1/i],
     clipL: [/clip[-_]?l/i],
     t5xxl: [/t5xxl/i, /t5-v1_1-xxl/i, /t5.*\.gguf/i],
     llm: [/qwen[-_ .]?3(?![._-]?5)/i, /qwen.*(4b|8b|vl)/i, /mistral/i],
@@ -1352,6 +1364,7 @@ const FAMILY_HINTS: Record<
   },
   sd3: {
     vae: [/sd3.*vae/i, /diffusion_pytorch_model.*sd3/i],
+    tae: [/taesd[-_ .]?3/i],
     clipL: [/clip[-_]?l/i],
     clipG: [/clip[-_]?g/i],
     t5xxl: [/t5xxl/i, /t5-v1_1-xxl/i],
@@ -1359,6 +1372,7 @@ const FAMILY_HINTS: Record<
   },
   wan: {
     vae: [/wan.*vae/i, /wan_2\.1_vae/i, /wan2\.2.*vae/i],
+    tae: [/taew[-_ .]?2[._-]?1/i, /taeqi[-_ .]?2[._-]?1/i],
     t5xxl: [/umt5/i, /t5xxl/i, /wan.*t5/i],
     clipVision: [/clip_vision/i, /wan.*clip/i],
     foreign: /\b(flux|sd3|sd15|sdxl|moss|qwen)\b/i,
@@ -1377,10 +1391,12 @@ const FAMILY_HINTS: Record<
   },
   sdxl: {
     vae: [/sdxl.*vae/i, /sdxl_vae/i, /vae-ft/i, /fix_fp16/i],
+    tae: [/taesdxl/i],
     foreign: /\b(flux|wan|umt5|t5xxl|sd3|moss|qwen|sd15)\b/i,
   },
   sd15: {
     vae: [/vae-ft-mse/i, /sd15.*vae/i, /kl-f8-anime/i],
+    tae: [/taesd(?!xl|3)/i],
     foreign: /\b(flux|wan|umt5|t5xxl|sd3|moss|qwen|sdxl)\b/i,
   },
 };
@@ -1402,7 +1418,13 @@ function isCandidateEligibleForField(
   if (field === 'vaePath') {
     if (cat === 'llm' || cat === 'mmproj' || isMmprojLikeFileName(lowerName)) return false;
     if (/(clip[-_]?[lg]|t5xxl|umt5|tokenizer)/i.test(lowerName)) return false;
+    if (TAE_FILENAME_RE.test(lowerName)) return false;
     return true;
+  }
+  if (field === 'taePath') {
+    if (cat === 'llm' || cat === 'mmproj' || isMmprojLikeFileName(lowerName)) return false;
+    if (/(clip[-_]?[lg]|t5xxl|umt5|tokenizer)/i.test(lowerName)) return false;
+    return TAE_FILENAME_RE.test(lowerName);
   }
   if (field === 'llmVisionPath') {
     if (cat === 'vae') return false;
@@ -1489,6 +1511,26 @@ export function autoPairFamilyEncodersAndVae(
   const replace = Boolean(options?.replaceExisting);
   const fluxHaystack = `${model.name || ''} ${model.diffusionModelPath || ''} ${(model.tags || []).join(' ')}`;
   const isFlux2OrKlein = family === 'flux' && /flux[-_ .]?2|klein/i.test(fluxHaystack);
+  const isKleinModel = /klein/i.test(fluxHaystack);
+  const isFlux1Model = family === 'flux' && !isFlux2OrKlein && /flux[-_ .]?1\b|schnell/i.test(fluxHaystack);
+  const isQwenImage21 = /qwen[-_ .]?image[-_ .]?2[._-]?1|qwen[-_ .]?image/i.test(fluxHaystack);
+
+  let effectiveTaePatterns = hints.tae;
+  if (family === 'anima_qwen') {
+    effectiveTaePatterns = [/taeqi[-_ .]?2[._-]?1/i, /taew[-_ .]?2[._-]?1/i];
+  } else if (family === 'wan') {
+    effectiveTaePatterns = isQwenImage21
+      ? [/taeqi[-_ .]?2[._-]?1/i, /taew[-_ .]?2[._-]?1/i]
+      : [/taew[-_ .]?2[._-]?1/i, /taeqi[-_ .]?2[._-]?1/i];
+  } else if (family === 'flux' || family === 'moss') {
+    if (isKleinModel) {
+      effectiveTaePatterns = [/tiny[-_ .]?klein[-_ .]?3/i, /taef[-_ .]?2/i, /taef[-_ .]?1/i];
+    } else if (isFlux1Model) {
+      effectiveTaePatterns = [/taef[-_ .]?1/i, /taef[-_ .]?2/i];
+    } else {
+      effectiveTaePatterns = [/taef[-_ .]?2/i, /tiny[-_ .]?klein[-_ .]?3/i, /taef[-_ .]?1/i];
+    }
+  }
 
   const next: Partial<SdModelConfig> = { ...model };
   const assignField = (
@@ -1500,7 +1542,7 @@ export function autoPairFamilyEncodersAndVae(
     if (current && !replace) {
       return;
     }
-    if (patterns && patterns.length > 0) {
+    if (patterns && patterns.length > 0 && key !== 'taePath') {
       const reused = findReusableFamilyFieldFromModels(
         key,
         family,
@@ -1522,6 +1564,7 @@ export function autoPairFamilyEncodersAndVae(
   };
 
   assignField('vaePath', hints.vae, ['vae', 'encoders']);
+  assignField('taePath', effectiveTaePatterns, ['vae', 'encoders']);
   assignField(
     'clipLPath',
     family === 'flux' && isFlux2OrKlein ? undefined : hints.clipL,
@@ -1547,6 +1590,7 @@ export function autoPairFamilyEncodersAndVae(
 
 const SD_COMPONENT_AUTO_PAIR_FIELDS: SdEncoderVaeField[] = [
   'vaePath',
+  'taePath',
   'llmPath',
   'clipLPath',
   'clipGPath',
@@ -1627,9 +1671,11 @@ export function getSortedHubAssetsForSlot(
       return { tier: 2, recommended: false };
     }
     if (field === 'taePath') {
-      if (/\btae|taesd/i.test(lower)) return { tier: 0, recommended: true };
-      if (asset.sourceCategory === 'vae') return { tier: 1, recommended: false };
-      return { tier: 2, recommended: false };
+      const hit = !foreign && matchesPatterns(asset, familyHints?.tae);
+      if (hit) return { tier: 0, recommended: true };
+      if (TAE_FILENAME_RE.test(lower)) return { tier: 1, recommended: true };
+      if (asset.sourceCategory === 'vae') return { tier: 2, recommended: false };
+      return { tier: 3, recommended: false };
     }
     if (field === 'llmPath') {
       const hit = !foreign && matchesPatterns(asset, familyHints?.llm);
@@ -2037,6 +2083,7 @@ export function createSdModelConfig(
     keepVaeOnCpu: input.keepVaeOnCpu || 'default',
     diffusionFlashAttn: input.diffusionFlashAttn || 'default',
     vaeTilingDefault: input.vaeTilingDefault || 'default',
+    taeDecodeMode: normalizeSdTaeDecodeMode(input.taeDecodeMode),
   });
 }
 
@@ -2242,11 +2289,11 @@ export function buildActiveSdPayloadExtensions(
     const resolvedVae = resolveSharedSdFilePath(model.vaePath, 'vae', studio.sharedPaths);
     putIfDefined(loadExt, 'vaePath', resolvedVae);
     putIfDefined(overrideSettings, 'sd_vae', resolvedVae);
-    putIfDefined(
-      loadExt,
-      'taePath',
-      resolveSharedSdFilePath(model.taePath, 'vae', studio.sharedPaths)
-    );
+    const resolvedTae = resolveSharedSdFilePath(model.taePath, 'vae', studio.sharedPaths);
+    putIfDefined(loadExt, 'taePath', resolvedTae);
+    if (resolvedTae || model.taeDecodeMode) {
+      loadExt.taeDecodeMode = normalizeSdTaeDecodeMode(model.taeDecodeMode);
+    }
     putIfDefined(loadExt, 'clipLPath', model.clipLPath);
     putIfDefined(loadExt, 'clipGPath', model.clipGPath);
     putIfDefined(loadExt, 't5xxlPath', model.t5xxlPath);

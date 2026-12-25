@@ -188,6 +188,9 @@ export interface SdVaultFileEntry {
   name: string;
   sizeBytes: number;
   category: SdVaultCategory;
+  incomplete?: boolean;
+  hasResumablePart?: boolean;
+  partBytes?: number;
 }
 
 export interface StartLlamaParams {
@@ -256,6 +259,7 @@ export interface NativeDownloadStatus {
   targetPath: string;
   downloadedBytes: number;
   totalBytes: number;
+  resumableBytes?: number;
   speedBytesPerSec?: number;
   httpStatus?: number;
   metaJson?: string;
@@ -471,6 +475,7 @@ export interface StartSdServerParams {
   uncondDiffusionModelPath?: string;
   vaePath?: string;
   taePath?: string;
+  taeDecodeMode?: 'preview_only' | 'fast_decode';
   clipLPath?: string;
   clipGPath?: string;
   t5xxlPath?: string;
@@ -585,6 +590,7 @@ export interface PollSdJobResult {
   fileSize?: number;
   thumbnailDataUrl?: string;
   generationInfo?: string;
+  flatDecodeDetected?: boolean;
   progress?: {
     stage?: string;
     detail?: string;
@@ -843,6 +849,7 @@ export interface KoraOnDevicePlugin {
     subdir?: string;
     authToken?: string;
     authProvider?: 'huggingface' | 'civitai' | '';
+    hfMirrorBaseUrl?: string;
     targetVault?: 'sd_vault' | 'llm_vault' | 'kora_models' | '';
     sdCategory?: SdVaultCategory;
     metaJson?: string;
