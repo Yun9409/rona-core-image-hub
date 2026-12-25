@@ -6,3 +6,4 @@ export * from './imageBackends';
 export * from './modelHubAndComfy';
 export * from './modelHubDownloader';
 export * from './imageVisionAnalyzer';
+export type { ResponseLanguageOption } from './types/studio';

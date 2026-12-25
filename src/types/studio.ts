@@ -555,6 +555,15 @@ export interface PresetToggle {
   hasPlusOption?: boolean;
 }
 
+export type ResponseLanguageOption =
+  | '한국어'
+  | 'English'
+  | '日本語'
+  | '简体中文'
+  | 'Français'
+  | '원문 유지'
+  | '자동 (원문 유지)';
+
 export interface CharacterCard {
   id: string;
   spec: 'charx' | 'chara_card_v3' | 'chara_card_v2' | 'risum';
@@ -611,7 +620,7 @@ export interface CharacterCard {
   maxHistoryMessages?: number;
   /** Optional linked shared worldview ID (used in Workshop & 1:1 Chat RAG) */
   worldviewId?: string;
-  responseLang: '한국어' | 'English' | '日本語' | '简体中文' | 'Français' | '자동 (원문 유지)';
+  responseLang: ResponseLanguageOption;
   auxStatusMode: 'aux' | 'main' | 'off';
 }
 

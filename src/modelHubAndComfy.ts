@@ -428,7 +428,7 @@ export const CURATED_ONDEVICE_PACKAGES: HubDownloadItem[] = [
   {
     id: 'curated-embeddinggemma-2',
     name: 'EmbeddingGemma-2',
-    subtitle: 'NPU/GPU · 시맨틱 검색·로어북/LTM 임베딩용 (LiteRT-LM)',
+    subtitle: 'NPU/GPU · 시맨틱 검색·로어북 임베딩 · LiteRT-LM',
     source: 'huggingface',
     category: 'encoder',
     subdir: 'llm_models',
@@ -445,7 +445,7 @@ export const CURATED_ONDEVICE_PACKAGES: HubDownloadItem[] = [
   {
     id: 'curated-tinygarden-270m',
     name: 'TinyGarden-270M',
-    subtitle: 'FunctionGemma 270M · 초경량 함수/툴 호출용 (.litertlm)',
+    subtitle: 'FunctionGemma 270M · 경량 함수·도구 호출 · LiteRT-LM',
     source: 'huggingface',
     category: 'llm',
     subdir: 'llm_models',
@@ -463,7 +463,7 @@ export const CURATED_ONDEVICE_PACKAGES: HubDownloadItem[] = [
   {
     id: 'curated-mobileactions-270m',
     name: 'MobileActions-270M',
-    subtitle: 'FunctionGemma 270M · 모바일 액션/에이전트 제어용 (.litertlm)',
+    subtitle: 'FunctionGemma 270M · 모바일 액션·에이전트 제어 · LiteRT-LM',
     source: 'huggingface',
     category: 'llm',
     subdir: 'llm_models',
@@ -481,7 +481,7 @@ export const CURATED_ONDEVICE_PACKAGES: HubDownloadItem[] = [
   {
     id: 'curated-magic-touch',
     name: 'Magic touch',
-    subtitle: 'MediaPipe InteractiveSegmenter · 이미지 세그멘테이션용 (.tflite)',
+    subtitle: 'MediaPipe InteractiveSegmenter · 이미지 세그멘테이션 · TFLite',
     source: 'huggingface',
     category: 'encoder',
     subdir: 'llm_models',
@@ -968,8 +968,8 @@ export interface HubTokenVerificationResult {
 export const DEFAULT_HF_BASE_URL = 'https://huggingface.co';
 
 export const HF_MIRROR_PRESETS: ReadonlyArray<{ label: string; value: string }> = [
-  { label: '기본 (huggingface.co)', value: '' },
-  { label: 'HF Mirror (hf-mirror.com)', value: 'https://hf-mirror.com' },
+  { label: '기본 도메인 · huggingface.co', value: '' },
+  { label: 'HF Mirror · hf-mirror.com', value: 'https://hf-mirror.com' },
 ];
 
 /**

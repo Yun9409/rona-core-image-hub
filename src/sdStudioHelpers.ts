@@ -30,6 +30,31 @@ const { isNativeAndroidApp, KoraOnDevice } = imageHubNativeBridge;
 
 export const SD_MODELS_REGISTRY_KEY = 'kora_sd_models_registry';
 
+export const RESPONSE_LANGUAGE_OPTIONS: ReadonlyArray<{
+  value: '한국어' | 'English' | '日本語' | '简体中文' | 'Français' | '자동 (원문 유지)';
+  label: string;
+}> = [
+  { value: '한국어', label: '한국어' },
+  { value: 'English', label: 'English' },
+  { value: '日本語', label: '日本語' },
+  { value: '简体中文', label: '简体中文' },
+  { value: 'Français', label: 'Français' },
+  { value: '자동 (원문 유지)', label: '원문 유지' },
+];
+
+export function isOriginalResponseLanguage(lang?: string | null): boolean {
+  const clean = String(lang || '').trim();
+  return !clean || clean === '자동 (원문 유지)' || clean === '원문 유지';
+}
+
+export function formatResponseLanguageLabel(lang?: string | null): string {
+  const clean = String(lang || '').trim();
+  if (!clean || clean === '자동 (원문 유지)' || clean === '원문 유지') {
+    return '원문 유지';
+  }
+  return clean;
+}
+
 export function isSdVaultModelPath(filePath?: string): boolean {
   if (!filePath) return false;
   const norm = filePath.replace(/\\/g, '/').toLowerCase();
@@ -1101,7 +1126,7 @@ export interface SdArchOption<T extends string> {
 }
 
 export const SD_DIT_ARCH_OPTIONS: SdArchOption<SdDitArch>[] = [
-  { id: 'moss', label: 'MOSS Image', desc: 'MOSS-Image 계열 (Qwen/LLM 기반)', canonicalTags: ['moss-image'] },
+  { id: 'moss', label: 'MOSS Image', desc: 'MOSS-Image 계열', canonicalTags: ['moss-image'] },
   { id: 'anima_qwen', label: 'Anima / Qwen-Image', desc: 'Anima · Qwen-Image 계열', canonicalTags: ['anima-qwen'] },
   { id: 'flux', label: 'FLUX.1 / FLUX.2', desc: 'Black Forest Labs FLUX 계열', canonicalTags: ['flux'] },
   { id: 'sd3', label: 'SD3 / SD3.5', desc: 'Stability SD3 · SD3.5 계열', canonicalTags: ['sd3'] },
@@ -1118,7 +1143,7 @@ export const SD_CHECKPOINT_ARCH_OPTIONS: SdArchOption<SdCheckpointArch>[] = [
 export const DEFAULT_SD_API_BODY_TEMPLATES: SdApiBodyTemplatePreset[] = [
   {
     id: 'sdapi-default',
-    name: 'SDAPI 표준 (txt2img)',
+    name: 'SDAPI 표준',
     templateJson: JSON.stringify(
       {
         prompt: '{{prompt}}',
@@ -1419,8 +1444,8 @@ export function getSdFamilyComponentSlots(
       return [
         { field: 'vaePath', label: 'VAE · FLUX.2', category: 'vae', required: true },
         { field: 'llmPath', label: 'LLM 텍스트 인코더 · Qwen3.5', category: 'encoders', required: true },
-        { field: 'tokenizerPath', label: 'Tokenizer (tokenizer.json)', category: 'encoders', required: true },
-        { field: 'llmVisionPath', label: 'LLM 비전 프로젝터 (mmproj)', category: 'encoders', required: false },
+        { field: 'tokenizerPath', label: 'Tokenizer · tokenizer.json', category: 'encoders', required: true },
+        { field: 'llmVisionPath', label: '비전 프로젝터', category: 'encoders', required: false },
       ];
     case 'anima_qwen':
       return [
@@ -1435,13 +1460,13 @@ export function getSdFamilyComponentSlots(
     case 'flux':
       return [
         { field: 'vaePath', label: 'VAE · ae / flux2_ae', category: 'vae', required: true },
-        { field: 'llmPath', label: 'LLM · FLUX.2/3 Klein (Qwen/Mistral)', category: 'encoders', required: false },
+        { field: 'llmPath', label: 'LLM · FLUX.2/3 Klein', category: 'encoders', required: false },
         { field: 'clipLPath', label: 'CLIP-L · FLUX.1', category: 'encoders', required: false },
         { field: 't5xxlPath', label: 'T5-XXL · FLUX.1', category: 'encoders', required: false },
       ];
     case 'sd3':
       return [
-        { field: 'vaePath', label: 'VAE (선택)', category: 'vae', required: false },
+        { field: 'vaePath', label: '외부 VAE', category: 'vae', required: false },
         { field: 'clipLPath', label: 'CLIP-L', category: 'encoders', required: false },
         { field: 'clipGPath', label: 'CLIP-G', category: 'encoders', required: false },
         { field: 't5xxlPath', label: 'T5-XXL', category: 'encoders', required: false },
@@ -1450,7 +1475,7 @@ export function getSdFamilyComponentSlots(
       return [
         { field: 'vaePath', label: 'VAE · Wan', category: 'vae', required: true },
         { field: 't5xxlPath', label: 'T5-XXL · UMT5', category: 'encoders', required: true },
-        { field: 'clipVisionPath', label: 'CLIP Vision (I2V 선택)', category: 'encoders', required: false },
+        { field: 'clipVisionPath', label: 'CLIP Vision', category: 'encoders', required: false },
       ];
     case 'other_dit':
       return [
@@ -1462,7 +1487,7 @@ export function getSdFamilyComponentSlots(
     case 'sdxl':
     case 'sd15':
       return [
-        { field: 'vaePath', label: '외부 VAE (선택 · 미지정 시 내장 VAE)', category: 'vae', required: false },
+        { field: 'vaePath', label: '외부 VAE · 미지정 시 내장 사용', category: 'vae', required: false },
       ];
     case 'api':
     default:
@@ -1508,27 +1533,27 @@ export function getMissingRequiredSdComponents(model: Partial<SdModelConfig>): {
     missingVae = !hasVae;
     missingTextEncoder = !hasLlm;
     missingTokenizer = !hasTokenizer;
-    if (missingVae) missingLabels.push('VAE(--vae)');
-    if (missingTextEncoder) missingLabels.push('LLM 텍스트 인코더(--llm)');
-    if (missingTokenizer) missingLabels.push('Tokenizer(--tokenizer)');
+    if (missingVae) missingLabels.push('VAE');
+    if (missingTextEncoder) missingLabels.push('LLM 텍스트 인코더');
+    if (missingTokenizer) missingLabels.push('Tokenizer');
   } else if (family === 'anima_qwen' || family === 'z_image') {
     missingVae = !hasVae;
     missingTextEncoder = !hasLlm;
-    if (missingVae) missingLabels.push('VAE(--vae)');
-    if (missingTextEncoder) missingLabels.push('LLM 텍스트 인코더(--llm)');
+    if (missingVae) missingLabels.push('VAE');
+    if (missingTextEncoder) missingLabels.push('LLM 텍스트 인코더');
   } else if (family === 'flux') {
     missingVae = !hasVae;
     missingTextEncoder = !(hasLlm || (hasClipL && hasT5));
-    if (missingVae) missingLabels.push('VAE(--vae)');
-    if (missingTextEncoder) missingLabels.push('CLIP-L(--clip_l) + T5-XXL(--t5xxl) 또는 LLM(--llm)');
+    if (missingVae) missingLabels.push('VAE');
+    if (missingTextEncoder) missingLabels.push('CLIP-L + T5-XXL 또는 LLM 인코더');
   } else if (family === 'wan') {
     missingVae = !hasVae;
     missingTextEncoder = !hasT5;
-    if (missingVae) missingLabels.push('VAE(--vae)');
-    if (missingTextEncoder) missingLabels.push('T5-XXL / UMT5(--t5xxl)');
+    if (missingVae) missingLabels.push('VAE');
+    if (missingTextEncoder) missingLabels.push('T5-XXL / UMT5 인코더');
   } else if (family === 'other_dit') {
     missingVae = !hasVae;
-    if (missingVae) missingLabels.push('VAE(--vae)');
+    if (missingVae) missingLabels.push('VAE');
   }
 
   return { missingVae, missingTextEncoder, missingTokenizer, missingLabels };

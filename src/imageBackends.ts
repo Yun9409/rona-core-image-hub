@@ -208,7 +208,7 @@ export function captureImageGenerationSnapshot(
   const effectiveCacheMode = resolvedCache ? resolvedCache.cacheMode : 'none';
   const model =
     effectiveSettings.imageBackend === 'sd'
-      ? selectedModel?.name || effectiveSettings.sdModelName?.trim() || '로컬 이미지 (SD)'
+      ? selectedModel?.name || effectiveSettings.sdModelName?.trim() || '온디바이스 이미지'
       : effectiveSettings.imageBackend === 'openrouter'
         ? effectiveSettings.openRouterImageModel || 'openrouter'
         : effectiveSettings.imageBackend === 'novelai'
@@ -273,9 +273,9 @@ export interface SchedulerOption {
  * Full 2026 verified sampler suite (SD + Forge + ComfyUI + NovelAI V5)
  */
 export const ALL_IMAGE_SAMPLERS: SamplerOption[] = [
-  { value: 'default', label: '기본값 (모델 자동 선택)', forge: 'Euler a', comfy: 'euler', nai: 'k_euler_ancestral' },
-  { value: 'euler_a', label: 'Euler a (범용 · 애니메이션 권장)', forge: 'Euler a', comfy: 'euler_ancestral', nai: 'k_euler_ancestral' },
-  { value: 'euler', label: 'Euler (MOSS · Flux 2 · Z-Image · Qwen 권장)', forge: 'Euler', comfy: 'euler', nai: 'k_euler' },
+  { value: 'default', label: '모델 기본값', forge: 'Euler a', comfy: 'euler', nai: 'k_euler_ancestral' },
+  { value: 'euler_a', label: 'Euler a · 범용·애니메이션', forge: 'Euler a', comfy: 'euler_ancestral', nai: 'k_euler_ancestral' },
+  { value: 'euler', label: 'Euler · Flow·DiT 권장', forge: 'Euler', comfy: 'euler', nai: 'k_euler' },
   { value: 'heun', label: 'Heun', forge: 'Heun', comfy: 'heun', nai: 'k_euler' },
   { value: 'dpm2', label: 'DPM2', forge: 'DPM2', comfy: 'dpm_2', nai: 'k_dpm_2' },
   { value: 'dpm++2s_a', label: 'DPM++ 2S Ancestral', forge: 'DPM++ 2S a', comfy: 'dpmpp_2s_ancestral', nai: 'k_dpmpp_2s_ancestral' },
@@ -284,15 +284,15 @@ export const ALL_IMAGE_SAMPLERS: SamplerOption[] = [
   { value: 'dpm++2m_sde', label: 'DPM++ 2M SDE', forge: 'DPM++ 2M SDE', comfy: 'dpmpp_2m_sde', nai: 'k_dpmpp_2m_sde' },
   { value: 'dpm++3m_sde', label: 'DPM++ 3M SDE', forge: 'DPM++ 3M SDE', comfy: 'dpmpp_3m_sde', nai: 'k_dpmpp_2m_sde' },
   { value: 'dpm++_sde', label: 'DPM++ SDE', forge: 'DPM++ SDE', comfy: 'dpmpp_sde', nai: 'k_dpmpp_sde' },
-  { value: 'res_multistep', label: 'RES Multistep (DiT / Flux 2 / MOSS)', forge: 'Restart', comfy: 'res_multistep', nai: 'k_euler' },
-  { value: 'res_2s', label: 'RES 2S (고정밀 DiT)', forge: 'Restart', comfy: 'res_2s', nai: 'k_euler' },
-  { value: 'er_sde', label: 'ER-SDE (Anima / 최신 Flow)', forge: 'DPM++ 2M SDE', comfy: 'er_sde', nai: 'k_dpmpp_2m_sde' },
+  { value: 'res_multistep', label: 'RES Multistep · DiT·Flux 2·MOSS', forge: 'Restart', comfy: 'res_multistep', nai: 'k_euler' },
+  { value: 'res_2s', label: 'RES 2S · 고정밀 DiT', forge: 'Restart', comfy: 'res_2s', nai: 'k_euler' },
+  { value: 'er_sde', label: 'ER-SDE · Anima·Flow', forge: 'DPM++ 2M SDE', comfy: 'er_sde', nai: 'k_dpmpp_2m_sde' },
   { value: 'euler_cfg_pp', label: 'Euler CFG++', forge: 'Euler', comfy: 'euler_cfg_pp', nai: 'k_euler' },
   { value: 'euler_a_cfg_pp', label: 'Euler a CFG++', forge: 'Euler a', comfy: 'euler_ancestral_cfg_pp', nai: 'k_euler_ancestral' },
   { value: 'ipndm', label: 'iPNDM', forge: 'PLMS', comfy: 'ipndm', nai: 'k_euler' },
   { value: 'ipndm_v', label: 'iPNDM-v', forge: 'PLMS', comfy: 'ipndm_v', nai: 'k_euler' },
-  { value: 'lcm', label: 'LCM (4~8 스텝 고속)', forge: 'LCM', comfy: 'lcm', nai: 'k_euler' },
-  { value: 'tcd', label: 'TCD (고속 증류 모델)', forge: 'TCD', comfy: 'tcd', nai: 'k_euler' },
+  { value: 'lcm', label: 'LCM · 저스텝 고속', forge: 'LCM', comfy: 'lcm', nai: 'k_euler' },
+  { value: 'tcd', label: 'TCD · 증류 고속', forge: 'TCD', comfy: 'tcd', nai: 'k_euler' },
   { value: 'ddim_trailing', label: 'DDIM Trailing', forge: 'DDIM', comfy: 'ddim', nai: 'ddim_v3' },
   { value: 'ddim', label: 'DDIM', forge: 'DDIM', comfy: 'ddim', nai: 'ddim_v3' },
   { value: 'lms', label: 'LMS', forge: 'LMS', comfy: 'lms', nai: 'k_euler' },
@@ -304,23 +304,23 @@ export const ALL_IMAGE_SAMPLERS: SamplerOption[] = [
  * Full 2026 verified scheduler suite (SD + Forge + ComfyUI + NovelAI V5)
  */
 export const ALL_IMAGE_SCHEDULERS: SchedulerOption[] = [
-  { value: 'default', label: 'Default / Automatic (모델 권장 자동)', forge: 'Automatic', comfy: 'normal', nai: 'karras' },
-  { value: 'karras', label: 'Karras (SDXL / Illustrious / NAI 권장)', forge: 'Karras', comfy: 'karras', nai: 'karras' },
-  { value: 'simple', label: 'Simple (FLUX / Z-Image / MOSS 권장)', forge: 'Simple', comfy: 'simple', nai: 'native' },
-  { value: 'beta', label: 'Beta (DiT / 세부 묘사 강화)', forge: 'Beta', comfy: 'beta', nai: 'karras' },
-  { value: 'sgm_uniform', label: 'SGM Uniform (Turbo / Lightning)', forge: 'SGM Uniform', comfy: 'sgm_uniform', nai: 'native' },
+  { value: 'default', label: '모델 기본값', forge: 'Automatic', comfy: 'normal', nai: 'karras' },
+  { value: 'karras', label: 'Karras · SDXL·Illustrious', forge: 'Karras', comfy: 'karras', nai: 'karras' },
+  { value: 'simple', label: 'Simple · FLUX·Z-Image·MOSS', forge: 'Simple', comfy: 'simple', nai: 'native' },
+  { value: 'beta', label: 'Beta · DiT 세부 묘사', forge: 'Beta', comfy: 'beta', nai: 'karras' },
+  { value: 'sgm_uniform', label: 'SGM Uniform · Turbo·Lightning', forge: 'SGM Uniform', comfy: 'sgm_uniform', nai: 'native' },
   { value: 'discrete', label: 'Discrete / Normal', forge: 'Normal', comfy: 'normal', nai: 'native' },
   { value: 'exponential', label: 'Exponential', forge: 'Exponential', comfy: 'exponential', nai: 'exponential' },
-  { value: 'polyexponential', label: 'Polyexponential (NovelAI / Forge)', forge: 'Polyexponential', comfy: 'exponential', nai: 'polyexponential' },
-  { value: 'ays', label: 'AYS (Align Your Steps · 저스텝 고품질)', forge: 'Align Your Steps', comfy: 'ays', nai: 'karras' },
+  { value: 'polyexponential', label: 'Polyexponential · NovelAI·Forge', forge: 'Polyexponential', comfy: 'exponential', nai: 'polyexponential' },
+  { value: 'ays', label: 'AYS · 저스텝 보정', forge: 'Align Your Steps', comfy: 'ays', nai: 'karras' },
   { value: 'gits', label: 'GITS', forge: 'GITS', comfy: 'gits', nai: 'karras' },
   { value: 'lcm', label: 'LCM', forge: 'LCM', comfy: 'normal', nai: 'native' },
   { value: 'flux2', label: 'FLUX 2', forge: 'Simple', comfy: 'simple', nai: 'native' },
   { value: 'flux', label: 'FLUX', forge: 'Simple', comfy: 'simple', nai: 'native' },
   { value: 'kl_optimal', label: 'KL Optimal', forge: 'KL Optimal', comfy: 'kl_optimal', nai: 'karras' },
-  { value: 'bong_tangent', label: 'Bong Tangent (Anima / 최신 DiT)', forge: 'Beta', comfy: 'bong_tangent', nai: 'karras' },
+  { value: 'bong_tangent', label: 'Bong Tangent · Anima·DiT', forge: 'Beta', comfy: 'bong_tangent', nai: 'karras' },
   { value: 'ddim_uniform', label: 'DDIM Uniform', forge: 'DDIM', comfy: 'ddim_uniform', nai: 'native' },
-  { value: 'native', label: 'Native (NovelAI V5 기본)', forge: 'Automatic', comfy: 'normal', nai: 'native' },
+  { value: 'native', label: 'Native · NovelAI V5', forge: 'Automatic', comfy: 'normal', nai: 'native' },
 ];
 
 export function mapSamplerForBackend(rawSampler: string, backend: ImageBackendMode): string {
@@ -464,7 +464,7 @@ export function appendActiveLorasToPrompt(
 export const LATEST_OPENROUTER_IMAGE_MODELS = [
   {
     id: 'google/gemini-nano-banana-2.1',
-    label: 'Google: Nano Banana 2.1 (2026.10 최신)',
+    label: 'Google: Nano Banana 2.1 · 2026.10',
   },
   {
     id: 'google/gemini-3.1-flash-image',
@@ -496,10 +496,10 @@ export const LATEST_OPENROUTER_IMAGE_MODELS = [
  * Verified 2026 NovelAI Diffusion V5 & V4.5 official API model IDs
  */
 export const LATEST_NOVELAI_MODELS = [
-  { id: 'nai-diffusion-5-full', label: 'NovelAI Diffusion V5 Full (최신 · 다국어/자연어)' },
+  { id: 'nai-diffusion-5-full', label: 'NovelAI Diffusion V5 Full · 다국어·자연어' },
   {
     id: 'nai-diffusion-5-full-medium',
-    label: 'NovelAI Diffusion V5 Medium (14스텝 고속)',
+    label: 'NovelAI Diffusion V5 Medium · 14스텝 고속',
   },
   { id: 'nai-diffusion-5-curated', label: 'NovelAI Diffusion V5 Curated' },
   { id: 'nai-diffusion-4-5-full', label: 'NovelAI Diffusion V4.5 Full' },
@@ -522,7 +522,7 @@ export const CUSTOM_IMAGE_API_TEMPLATES: Array<{
     sampleModel: 'gpt-image-2.6-sunburst',
   },
   {
-    label: 'Together AI (Flux 2 / Qwen-Image 2.1 / Z-Image)',
+    label: 'Together AI · Flux 2 · Qwen-Image 2.1 · Z-Image',
     url: 'https://api.together.xyz/v1/images/generations',
     protocol: 'openai_images',
     sampleModel: 'black-forest-labs/FLUX.2-pro',
@@ -540,13 +540,13 @@ export const CUSTOM_IMAGE_API_TEMPLATES: Array<{
     sampleModel: 'grok-2-image',
   },
   {
-    label: '원격 SD WebUI (RunPod / Tunnel)',
+    label: '원격 SD WebUI',
     url: 'https://your-tunnel-host.example/sdapi/v1/txt2img',
     protocol: 'sdapi',
     sampleModel: '',
   },
   {
-    label: '기타 (완전 직접 입력)',
+    label: '직접 입력',
     url: '',
     protocol: 'openai_images',
     sampleModel: '',
@@ -4587,7 +4587,7 @@ async function generateViaNativeSdCpp(options: {
             fileSize: typeof job.fileSize === 'number' && job.fileSize > 0 ? job.fileSize : undefined,
             mimeType: job.mimeType || 'image/png',
             seed: actualSeed,
-            model: selectedModel?.name || settings.sdModelName.trim() || '로컬 이미지 (SD)',
+            model: selectedModel?.name || settings.sdModelName.trim() || '온디바이스 이미지',
             backend: 'sd',
             timingSummary,
             ...(job.flatDecodeDetected ? { flatDecodeDetected: true } : {}),
@@ -4597,7 +4597,7 @@ async function generateViaNativeSdCpp(options: {
         return {
           dataUrl: ensureDataUrl(b64, mime),
           seed: actualSeed,
-          model: selectedModel?.name || settings.sdModelName.trim() || '로컬 이미지 (SD)',
+          model: selectedModel?.name || settings.sdModelName.trim() || '온디바이스 이미지',
           backend: 'sd',
           timingSummary,
           ...(job.flatDecodeDetected ? { flatDecodeDetected: true } : {}),
@@ -6132,7 +6132,7 @@ export async function testImageBackendConnection(
         return {
           ok: true,
           latencyMs: Math.round(performance.now() - start),
-          message: `로컬 이미지 (SD) 연결 성공 (${base}) · 모델 ${models.length}개 · 샘플러 ${samplers.length}개`,
+          message: `온디바이스 이미지 연결 성공 · ${base} · 모델 ${models.length}개 · 샘플러 ${samplers.length}개`,
           models,
           samplers,
           schedulers,
@@ -7138,7 +7138,7 @@ export async function startSdStudioGeneration(
         }),
       {
         signal: controller.signal,
-        activityLabel: '로컬 이미지 (SD) 생성 중…',
+        activityLabel: '온디바이스 이미지 생성 중…',
       }
     );
 
