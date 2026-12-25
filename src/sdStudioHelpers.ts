@@ -891,6 +891,40 @@ export function getErrorHttpStatus(err: unknown): number | undefined {
   return typeof st === 'number' && Number.isFinite(st) ? st : undefined;
 }
 
+export const HTML_RESPONSE_ERROR_MESSAGE =
+  '원격 서버가 올바른 응답 대신 웹 페이지를 반환했습니다. 서버 주소와 연결 상태를 확인해 주세요.';
+
+export const INVALID_JSON_RESPONSE_ERROR_MESSAGE =
+  '원격 서버 응답을 해석하지 못했습니다. 서버 주소와 연결 상태를 확인해 주세요.';
+
+export function isLikelyHtmlResponse(
+  contentType: string | null | undefined,
+  bodyText: string
+): boolean {
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) {
+    return true;
+  }
+  return bodyText.trimStart().startsWith('<');
+}
+
+export async function parseSafeJsonResponse<T = unknown>(res: Response): Promise<T> {
+  const contentType = res.headers.get('content-type') || '';
+  const rawText = await res.text();
+  if (isLikelyHtmlResponse(contentType, rawText)) {
+    throw new Error(HTML_RESPONSE_ERROR_MESSAGE);
+  }
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return {} as T;
+  }
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    throw new Error(INVALID_JSON_RESPONSE_ERROR_MESSAGE);
+  }
+}
+
 export function normalizeSdTaeDecodeMode(raw?: string): SdTaeDecodeMode {
   const clean = String(raw || '').trim().toLowerCase();
   return clean === 'fast_decode' ? 'fast_decode' : 'preview_only';

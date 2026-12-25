@@ -22,7 +22,9 @@ import {
   getErrorHttpStatus,
   getMissingRequiredSdComponents,
   getSelectedSdModelConfig,
+  HTML_RESPONSE_ERROR_MESSAGE,
   isFlowMatchingDitFamily,
+  isLikelyHtmlResponse,
   isQuantizedSdWeightType,
   isQwenImage21TurboModel,
   isSdModelConvertibleToGguf,
@@ -32,6 +34,7 @@ import {
   normalizeSdTaeDecodeMode,
   normalizeSdWeightType,
   parseCustomSigmasList,
+  parseSafeJsonResponse,
   QWEN_IMAGE_2_1_TURBO_CUSTOM_SIGMAS,
   resolveEffectiveSdSettingsForModel,
   resolveEffectiveSdStepCache,
@@ -940,6 +943,9 @@ export async function resolveRemoteOrJsonCall(options: {
 
     const linkHeader = res.headers.get('link') || undefined;
     const text = await res.text();
+    if (isLikelyHtmlResponse(ct, text)) {
+      throw new Error(HTML_RESPONSE_ERROR_MESSAGE);
+    }
     try {
       return {
         isBinary: false,
@@ -979,14 +985,14 @@ export async function resolveRemoteOrJsonCall(options: {
     signal
   );
 
-  const proxyJson = (await proxyRes.json()) as {
+  const proxyJson = await parseSafeJsonResponse<{
     isBinary?: boolean;
     contentType?: string;
     base64?: string;
     data?: unknown;
     linkHeader?: string;
     error?: string;
-  };
+  }>(proxyRes);
   if (!proxyRes.ok) {
     throw createHttpStatusError(proxyRes.status, proxyJson.error);
   }

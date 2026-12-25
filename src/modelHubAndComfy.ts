@@ -1,6 +1,6 @@
 import { getImageHubAdapters, imageHubNativeBridge } from './adapters';
-import type { EngineSettings, LocalModel } from './types/studio';
-import { normalizeUrl, parseExtraHeadersJson } from './localBackends';
+import type { EngineSettings } from './types/studio';
+import { normalizeUrl } from './localBackends';
 import {
   detectImageMime,
   getEffectiveImageToken,
@@ -12,7 +12,10 @@ import {
   createHttpStatusError,
   extractRecommendedLoraStrengthFromText,
   getErrorHttpStatus,
+  HTML_RESPONSE_ERROR_MESSAGE,
+  isLikelyHtmlResponse,
   normalizeLoraTriggerWords,
+  parseSafeJsonResponse,
 } from './sdStudioHelpers';
 import {
   buildComfyWorkflowSchemaCache,
@@ -695,9 +698,17 @@ async function fetchCoreHfApiJson(
       const res = await activeFetch(targetUrl, { method: 'GET', headers, signal: ctrl.signal });
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
+        if (
+          res.status !== 401 &&
+          res.status !== 403 &&
+          res.status !== 429 &&
+          isLikelyHtmlResponse(res.headers.get('content-type'), errText)
+        ) {
+          throw new Error(HTML_RESPONSE_ERROR_MESSAGE);
+        }
         throw createHttpStatusError(res.status, errText);
       }
-      const data = await res.json();
+      const data = await parseSafeJsonResponse(res);
       return { data, linkHeader: res.headers.get('link') };
     }
     const proxyRes = await activeFetch('/api/image/proxy', {
@@ -715,11 +726,11 @@ async function fetchCoreHfApiJson(
       }),
       signal: ctrl.signal,
     });
-    const proxyJson = (await proxyRes.json().catch(() => ({}))) as {
+    const proxyJson = await parseSafeJsonResponse<{
       error?: string;
       data?: unknown;
       linkHeader?: string;
-    };
+    }>(proxyRes);
     if (!proxyRes.ok) {
       throw createHttpStatusError(proxyRes.status, proxyJson.error);
     }

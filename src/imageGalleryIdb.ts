@@ -1,6 +1,5 @@
 import { Capacitor } from '@capacitor/core';
 import type { GallerySourceType, GeneratedImageItem } from './types/studio';
-import { getNativeWebViewFetch } from './localBackends';
 import { imageHubNativeBridge } from './adapters';
 const { KoraOnDevice, isNativeAndroidApp } = imageHubNativeBridge;
 
@@ -1423,9 +1422,7 @@ export async function saveGalleryImagesBatchToIdb(
   if (eligible.length === 0) return [];
 
   const concurrency = Math.max(1, Math.min(8, Math.floor(opts?.concurrency ?? 4)));
-  const prepared: Array<{ fullRecord: GeneratedImageItem; meta: GeneratedImageItem }> = new Array(
-    eligible.length,
-  );
+  const prepared: Array<{ fullRecord: GeneratedImageItem; meta: GeneratedImageItem }> = [];
   let cursor = 0;
 
   async function worker(): Promise<void> {
