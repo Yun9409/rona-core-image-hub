@@ -130,6 +130,8 @@ export interface GenerateImageParams {
   sdControlNetImageDataUrl?: string;
   /** Optional runtime IP-Adapter reference image (data URL) for Lana / sd backend */
   sdIpAdapterImageDataUrl?: string;
+  /** Optional explicit batch count for a single native generation request (defaults to 1) */
+  batchCount?: number;
   signal?: AbortSignal;
   onProgress?: (progress: ImageGenerationProgress) => void;
   onSdModelConverted?: (info: {
@@ -3639,6 +3641,47 @@ function isOpenClRuntimeError(msg: string, sdLogTail?: string): boolean {
   );
 }
 
+export function resolveLocalSdCppUpscaleTileSize(
+  configuredTileSize: number | undefined,
+  availRamMb?: number
+): number {
+  const hasExplicitNonDefault =
+    typeof configuredTileSize === 'number' &&
+    Number.isFinite(configuredTileSize) &&
+    configuredTileSize >= 32 &&
+    Math.round(configuredTileSize) !== 128;
+  if (hasExplicitNonDefault) {
+    return Math.round(configuredTileSize);
+  }
+  const knownRam =
+    typeof availRamMb === 'number' && Number.isFinite(availRamMb) && availRamMb > 0
+      ? availRamMb
+      : 0;
+  if (knownRam >= 5120) return 384;
+  if (knownRam >= 3072) return 256;
+  return 128;
+}
+
+export function resolveSdCppPreviewInterval(
+  rawPreviewStride: number | undefined,
+  steps: number,
+  isNativeLoopback?: boolean
+): number {
+  const defaultInterval = isNativeLoopback ? (steps >= 16 ? 4 : 2) : 2;
+  if (
+    typeof rawPreviewStride === 'number' &&
+    Number.isFinite(rawPreviewStride) &&
+    rawPreviewStride >= 1
+  ) {
+    const rounded = Math.round(rawPreviewStride);
+    if (isNativeLoopback && rounded === 2) {
+      return defaultInterval;
+    }
+    return rounded;
+  }
+  return defaultInterval;
+}
+
 export function buildSdCppImgGenPayload(options: {
   settings: EngineSettings;
   params: GenerateImageParams;
@@ -3650,6 +3693,7 @@ export function buildSdCppImgGenPayload(options: {
   totalRamMb?: number;
   serverReused?: boolean;
   activeBackendLabel?: string;
+  isNativeLoopback?: boolean;
 }): Record<string, unknown> {
   const {
     settings,
@@ -3662,6 +3706,7 @@ export function buildSdCppImgGenPayload(options: {
     totalRamMb,
     serverReused,
     activeBackendLabel,
+    isNativeLoopback,
   } = options;
   const sdStudio = resolveSdStudioSettings(settings.sdStudio);
   const showPreview = sdStudio.showDiffusionProcess ?? true;
@@ -3750,12 +3795,16 @@ export function buildSdCppImgGenPayload(options: {
     width,
     height,
     seed: usedSeed,
-    batch_count: Math.max(1, Math.min(8, Math.round(sdStudio.generationOptions.batchCount || 1))),
+    batch_count: Math.max(1, Math.min(8, Math.round(params.batchCount ?? 1))),
     embed_image_metadata: true,
     output_format: 'png',
     output_compression: 100,
     preview: showPreview ? (selectedModel?.taePath?.trim() ? 'tae' : 'proj') : 'none',
-    preview_interval: Math.max(1, Math.round(sdStudio.previewStride || 2)),
+    preview_interval: resolveSdCppPreviewInterval(
+      settings.sdStudio?.previewStride,
+      steps,
+      isNativeLoopback
+    ),
     sample_params: sampleParams,
   };
 
@@ -3802,12 +3851,15 @@ export function buildSdCppImgGenPayload(options: {
       : !isHexagonVae && isImg2Img
         ? 640 * 640
         : 768 * 768;
+  const isDitModel = selectedModel?.kind === 'dit';
+  const longEdge = Math.max(width, height);
+  const autoLongEdgeThreshold = !isDitModel && hasFourGiBRam ? 1536 : 1152;
   const vaeTilingEnabled =
     effectiveVaeMode === 'on'
       ? true
       : effectiveVaeMode === 'off'
         ? false
-        : pixels > autoTileAbovePixels || Math.max(width, height) >= 1152;
+        : pixels > autoTileAbovePixels || longEdge >= autoLongEdgeThreshold;
   const vaeTilingParams: Record<string, unknown> = {
     enabled: vaeTilingEnabled,
   };
@@ -4101,7 +4153,12 @@ async function generateViaNativeSdCpp(options: {
   const sdStudio = resolveSdStudioSettings(settings.sdStudio);
   const showPreview = sdStudio.showDiffusionProcess ?? true;
   const previewModeLabel = showPreview ? (selectedModel?.taePath?.trim() ? 'tae' : 'proj') : 'none';
-  const previewIntervalVal = Math.max(1, Math.round(sdStudio.previewStride || 2));
+  const stepsForPreview = Math.max(1, Math.min(1000, Math.round(settings.imgSteps || 20)));
+  const previewIntervalVal = resolveSdCppPreviewInterval(
+    settings.sdStudio?.previewStride,
+    stepsForPreview,
+    isNativeLoopback
+  );
   const previewDiagTag = showPreview ? `${previewModeLabel}(${previewIntervalVal}s)` : 'none';
   const formatDiagWithPreview = (raw?: string): string | undefined => {
     const clean = (raw || '').trim();
@@ -4146,6 +4203,7 @@ async function generateViaNativeSdCpp(options: {
     totalRamMb,
     serverReused,
     activeBackendLabel: initialBackendLabel,
+    isNativeLoopback,
   });
 
   await drainResidualNativeSdCppJob(rootBase, token, extraHeaders, params.signal);
@@ -5025,7 +5083,13 @@ async function generateViaNativeSdCpp(options: {
       }
 
       const idleForwardMs = Date.now() - lastForwardProgressMs;
-      await new Promise((r) => setTimeout(r, idleForwardMs >= 2500 ? 800 : POLL_INTERVAL_MS));
+      const pollWaitMs =
+        hasEnteredSampling || isPostSamplingStage
+          ? 250
+          : idleForwardMs >= 2500
+            ? 800
+            : POLL_INTERVAL_MS;
+      await new Promise((r) => setTimeout(r, pollWaitMs));
     }
   } finally {
     if (params.signal) {
@@ -5215,7 +5279,7 @@ async function applyRemoteSdApiAutoUpscale(options: {
   return result;
 }
 
-async function applyLocalSdCppAutoUpscale(options: {
+export async function applyLocalSdCppAutoUpscale(options: {
   result: GenerateImageResult;
   rootBase: string;
   token?: string;
@@ -5223,8 +5287,19 @@ async function applyLocalSdCppAutoUpscale(options: {
   sdStudio: SdStudioSettings;
   settings: EngineSettings;
   params: GenerateImageParams;
+  availRamMb?: number;
+  isNativeLoopbackSd?: boolean;
 }): Promise<GenerateImageResult> {
-  const { result, rootBase, token, sdStudio, settings, params } = options;
+  const {
+    result,
+    rootBase,
+    token,
+    sdStudio,
+    settings,
+    params,
+    availRamMb,
+    isNativeLoopbackSd,
+  } = options;
   const targetScale: 2 | 4 = sdStudio.autoUpscaleScale === 4 ? 4 : 2;
   params.onProgress?.({
     phase: `자동 업스케일 (×${targetScale}) 처리 중...`,
@@ -5278,28 +5353,39 @@ async function applyLocalSdCppAutoUpscale(options: {
           ? matchedUpscaler.scale
           : inferUpscalerNativeScale(matchedUpscaler.name);
       const repeats = modelScale === 2 && targetScale === 4 ? 2 : 1;
-      const tileSize =
-        typeof sdStudio.hiresFix?.tileSize === 'number' &&
-        Number.isFinite(sdStudio.hiresFix.tileSize) &&
-        sdStudio.hiresFix.tileSize >= 32
-          ? Math.round(sdStudio.hiresFix.tileSize)
-          : 128;
+      const tileSize = resolveLocalSdCppUpscaleTileSize(sdStudio.hiresFix?.tileSize, availRamMb);
+      const preferIntermediateWebp = Boolean(isNativeLoopbackSd) && modelScale > targetScale;
 
-      const upscaleRes = await resolveRemoteOrJsonCall({
-        targetUrl: `${rootBase}/sdcpp/v1/upscale`,
-        method: 'POST',
-        token,
-        payload: {
-          image: upscaleImageB64,
-          upscaler: configuredValid ? matchedUpscaler.name : '',
-          repeats,
-          tile_size: tileSize,
-          output_format: 'png',
-          output_compression: 100,
-        },
-        timeoutMs: 180000,
-        signal: params.signal,
-      });
+      const sendUpscaleRequest = (format: 'webp' | 'png') =>
+        resolveRemoteOrJsonCall({
+          targetUrl: `${rootBase}/sdcpp/v1/upscale`,
+          method: 'POST',
+          token,
+          payload: {
+            image: upscaleImageB64,
+            upscaler: configuredValid ? matchedUpscaler.name : '',
+            repeats,
+            tile_size: tileSize,
+            output_format: format,
+            output_compression: format === 'webp' ? 95 : 100,
+          },
+          timeoutMs: 180000,
+          signal: params.signal,
+        });
+
+      let upscaleRes: Awaited<ReturnType<typeof resolveRemoteOrJsonCall>>;
+      if (preferIntermediateWebp) {
+        try {
+          upscaleRes = await sendUpscaleRequest('webp');
+        } catch (webpErr) {
+          if (webpErr instanceof Error && webpErr.name === 'AbortError') {
+            throw webpErr;
+          }
+          upscaleRes = await sendUpscaleRequest('png');
+        }
+      } else {
+        upscaleRes = await sendUpscaleRequest('png');
+      }
 
       const upData = upscaleRes.data as {
         images?: Array<{ b64_json?: string }>;
@@ -5314,6 +5400,7 @@ async function applyLocalSdCppAutoUpscale(options: {
       if (typeof outB64 === 'string' && outB64.trim().length > 64) {
         const upMime = detectImageMimeFromBase64(outB64);
         let finalDataUrl = ensureDataUrl(outB64, upMime);
+        let finalMime = upMime;
         let finalW = targetW;
         let finalH = targetH;
         const outDims = await getImageDimensionsFromSource(finalDataUrl);
@@ -5328,6 +5415,7 @@ async function applyLocalSdCppAutoUpscale(options: {
             );
             if (downsampled) {
               finalDataUrl = downsampled.dataUrl;
+              finalMime = 'image/png';
               finalW = downsampled.width;
               finalH = downsampled.height;
             }
@@ -5347,7 +5435,7 @@ async function applyLocalSdCppAutoUpscale(options: {
           nativePath: undefined,
           thumbnailDataUrl: undefined,
           fileSize: undefined,
-          mimeType: 'image/png',
+          mimeType: finalMime,
           width: finalW,
           height: finalH,
           timingSummary: appendUpscaleNoteToTiming(result.timingSummary, note),
@@ -5561,6 +5649,8 @@ async function generateViaLanaLocalSd(
           sdStudio,
           settings,
           params,
+          availRamMb,
+          isNativeLoopbackSd,
         });
       } else {
         result = await applyRemoteSdApiAutoUpscale({
