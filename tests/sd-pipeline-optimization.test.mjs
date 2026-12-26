@@ -5,6 +5,8 @@ import {
   applyLocalSdCppAutoUpscale,
   buildSdCppImgGenPayload,
   configureImageHubAdapters,
+  extractSdCppUpscalers,
+  generateStudioImage,
   resolveLocalSdCppUpscaleTileSize,
   resolveSdStudioSettings,
 } from '../dist/index.js';
@@ -231,5 +233,239 @@ describe('@rona/core-image-hub SD pipeline optimization (v1.0.15)', () => {
       isNativeLoopback: true,
     });
     assert.equal(explicitStride.preview_interval, 5);
+  });
+
+  it('enables vae_tiling for Hires.fix target resolution and prioritizes latent interpolation over residual ESRGAN model', () => {
+    const ckptSingle = buildSdCppImgGenPayload({
+      settings: makeBaseSettings({ imgWidth: 832, imgHeight: 1216 }),
+      params: { prompt: 'portrait' },
+      usedSeed: 10,
+      selectedModel: { kind: 'checkpoint', name: 'SDXL Illustrious' },
+      resolvedLoras: [],
+      availRamMb: 6144,
+    });
+    assert.equal(ckptSingle.vae_tiling_params.enabled, false);
+
+    const ckptHires = buildSdCppImgGenPayload({
+      settings: makeBaseSettings({
+        imgWidth: 832,
+        imgHeight: 1216,
+        sdStudio: {
+          hiresFix: {
+            enabled: 'on',
+            scale: 1.5,
+            upscaler: 'Latent (bicubic antialiased)',
+            upscalerModel: 'RealESRGAN_x4plus.pth',
+          },
+        },
+      }),
+      params: { prompt: 'portrait hires' },
+      usedSeed: 10,
+      selectedModel: { kind: 'checkpoint', name: 'SDXL Illustrious' },
+      resolvedLoras: [],
+      availRamMb: 6144,
+      isNativeLoopback: true,
+    });
+    assert.equal(ckptHires.vae_tiling_params.enabled, true);
+    assert.equal(ckptHires.hires.upscaler, 'Latent (bicubic antialiased)');
+    assert.equal(ckptHires.preview, 'none');
+
+    const ckptHiresEsrgan = buildSdCppImgGenPayload({
+      settings: makeBaseSettings({
+        imgWidth: 832,
+        imgHeight: 1216,
+        sdStudio: {
+          hiresFix: {
+            enabled: 'on',
+            scale: 1.5,
+            upscaler: 'esrgan',
+            upscalerModel: 'RealESRGAN_x4plus.pth',
+          },
+        },
+      }),
+      params: { prompt: 'portrait hires esrgan' },
+      usedSeed: 10,
+      selectedModel: { kind: 'checkpoint', name: 'SDXL Illustrious', taePath: '/models/tae.safetensors' },
+      resolvedLoras: [],
+      availRamMb: 6144,
+      isNativeLoopback: true,
+    });
+    assert.equal(ckptHiresEsrgan.hires.upscaler, 'RealESRGAN_x4plus.pth');
+    assert.equal(ckptHiresEsrgan.preview, 'tae');
+    assert.equal(ckptHiresEsrgan.preview_interval, 20);
+
+    const ckptHiresNoneGuard = buildSdCppImgGenPayload({
+      settings: makeBaseSettings({
+        imgWidth: 832,
+        imgHeight: 1216,
+        sdStudio: {
+          hiresFix: {
+            enabled: 'on',
+            scale: 1.5,
+            upscaler: 'None',
+          },
+        },
+      }),
+      params: { prompt: 'portrait none guard' },
+      usedSeed: 10,
+      selectedModel: { kind: 'checkpoint', name: 'SDXL Illustrious' },
+      resolvedLoras: [],
+      availRamMb: 6144,
+    });
+    assert.equal(ckptHiresNoneGuard.hires.upscaler, 'Latent (bicubic antialiased)');
+  });
+
+  it('filters built-in non-model upscalers, prefers lightweight 6B on mobile loopback, sends real model name and WebP 95', async () => {
+    const caps = {
+      upscalers: [
+        { name: 'None', model: false, image_upscale: false },
+        { name: 'Lanczos', model: false, image_upscale: false },
+        { name: 'Nearest', model: false, image_upscale: false },
+        { name: 'Latent (bicubic)', model: false, image_upscale: false },
+        { name: 'RealESRGAN_x4plus.pth', model: true, image_upscale: true, upscale_factor: 4 },
+        { name: 'RealESRGAN_x4plus_anime_6B.pth', model: true, image_upscale: true, upscale_factor: 4 },
+      ],
+    };
+    const filtered = extractSdCppUpscalers(caps);
+    assert.deepEqual(
+      filtered.map((u) => u.name),
+      ['RealESRGAN_x4plus.pth', 'RealESRGAN_x4plus_anime_6B.pth']
+    );
+
+    const receivedRequests = [];
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}');
+        receivedRequests.push(parsed);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ images: [{ b64_json: PNG_1X1_B64 }] }));
+      });
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const rootBase = `http://127.0.0.1:${addr.port}`;
+    configureImageHubAdapters({
+      http: { isLocalOrLanUrl: (u) => /^http:\/\/127\.0\.0\.1:/i.test(String(u || '')) },
+    });
+
+    try {
+      const settings = makeBaseSettings({
+        sdStudio: {
+          autoUpscale: true,
+          autoUpscaleScale: 4,
+          hiresFix: { tileSize: 128, upscalerModel: '' },
+        },
+      });
+      const sdStudio = resolveSdStudioSettings(settings.sdStudio);
+      const phases = [];
+      const out = await applyLocalSdCppAutoUpscale({
+        result: {
+          dataUrl: `data:image/png;base64,${PNG_1X1_B64}`,
+          seed: 42,
+          model: 'sdxl',
+          backend: 'sd',
+          width: 832,
+          height: 1216,
+        },
+        rootBase,
+        caps,
+        sdStudio,
+        settings,
+        params: {
+          prompt: 'test',
+          onProgress: (p) => {
+            if (p.phase) phases.push(p.phase);
+          },
+        },
+        availRamMb: 6144,
+        isNativeLoopbackSd: true,
+      });
+
+      assert.equal(receivedRequests.length, 1);
+      assert.equal(receivedRequests[0].upscaler, 'RealESRGAN_x4plus_anime_6B.pth');
+      assert.equal(receivedRequests[0].output_format, 'webp');
+      assert.equal(receivedRequests[0].output_compression, 95);
+      assert.match(out.timingSummary || '', /^업스케일 \d+\.\ds · ×4$/);
+      assert.equal(phases.some((p) => /[()]/.test(p)), false);
+    } finally {
+      configureImageHubAdapters({ http: { isLocalOrLanUrl: () => false } });
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it('does not invoke /sdcpp/v1/upscale when hiresFix is enabled alongside autoUpscale', async () => {
+    let upscaleCalls = 0;
+    let imgGenCalls = 0;
+    const server = http.createServer((req, res) => {
+      if (req.url === '/sdcpp/v1/capabilities') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            upscalers: [{ name: 'RealESRGAN_x4plus_anime_6B.pth', model: true, image_upscale: true, upscale_factor: 4 }],
+          })
+        );
+        return;
+      }
+      if (req.url === '/sdcpp/v1/img_gen') {
+        imgGenCalls += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 'job-1', poll_url: '/sdcpp/v1/jobs/job-1' }));
+        return;
+      }
+      if (req.url?.startsWith('/sdcpp/v1/jobs/job-1')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'completed',
+            result: { images: [{ index: 0, b64_json: PNG_1X1_B64 }] },
+          })
+        );
+        return;
+      }
+      if (req.url === '/sdcpp/v1/upscale') {
+        upscaleCalls += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ images: [{ b64_json: PNG_1X1_B64 }] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const rootBase = `http://127.0.0.1:${addr.port}`;
+    configureImageHubAdapters({
+      http: { isLocalOrLanUrl: (u) => /^http:\/\/127\.0\.0\.1:/i.test(String(u || '')) },
+    });
+
+    try {
+      const settings = makeBaseSettings({
+        imageBackend: 'sd',
+        sdBaseUrl: rootBase,
+        sdStudio: {
+          autoUpscale: true,
+          autoUpscaleScale: 2,
+          hiresFix: {
+            enabled: 'on',
+            scale: 1.5,
+            upscaler: 'Latent (bicubic antialiased)',
+          },
+        },
+      });
+      await generateStudioImage(settings, { prompt: 'hires without duplicate upscale' });
+      assert.equal(imgGenCalls, 1);
+      assert.equal(upscaleCalls, 0);
+    } finally {
+      configureImageHubAdapters({ http: { isLocalOrLanUrl: () => false } });
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 });

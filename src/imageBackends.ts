@@ -3789,6 +3789,23 @@ export function buildSdCppImgGenPayload(options: {
     sampleParams.custom_sigmas = effectiveCustomSigmas;
   }
 
+  const hr = sdStudio.hiresFix;
+  const hiresActive = hr?.enabled === 'on';
+  const hasTae = Boolean(selectedModel?.taePath?.trim());
+  const effectivePreview = !showPreview
+    ? 'none'
+    : isNativeLoopback && hiresActive
+      ? hasTae
+        ? 'tae'
+        : 'none'
+      : hasTae
+        ? 'tae'
+        : 'proj';
+  const effectivePreviewInterval =
+    isNativeLoopback && hiresActive && hasTae
+      ? Math.max(4, steps)
+      : resolveSdCppPreviewInterval(settings.sdStudio?.previewStride, steps, isNativeLoopback);
+
   const payload: Record<string, unknown> = {
     prompt: basePrompt,
     negative_prompt: negPrompt,
@@ -3799,12 +3816,8 @@ export function buildSdCppImgGenPayload(options: {
     embed_image_metadata: true,
     output_format: 'png',
     output_compression: 100,
-    preview: showPreview ? (selectedModel?.taePath?.trim() ? 'tae' : 'proj') : 'none',
-    preview_interval: resolveSdCppPreviewInterval(
-      settings.sdStudio?.previewStride,
-      steps,
-      isNativeLoopback
-    ),
+    preview: effectivePreview,
+    preview_interval: effectivePreviewInterval,
     sample_params: sampleParams,
   };
 
@@ -3833,7 +3846,19 @@ export function buildSdCppImgGenPayload(options: {
       : modelVaePref === 'on' || modelVaePref === 'off'
         ? modelVaePref
         : 'default';
-  const pixels = width * height;
+  const hrScale =
+    typeof hr?.scale === 'number' && Number.isFinite(hr.scale) && hr.scale > 0 ? hr.scale : 1.5;
+  const effOutW = hiresActive
+    ? typeof hr.width === 'number' && Number.isFinite(hr.width) && hr.width > 0
+      ? Math.round(hr.width)
+      : Math.round(width * hrScale)
+    : width;
+  const effOutH = hiresActive
+    ? typeof hr.height === 'number' && Number.isFinite(hr.height) && hr.height > 0
+      ? Math.round(hr.height)
+      : Math.round(height * hrScale)
+    : height;
+  const pixels = Math.max(width * height, effOutW * effOutH);
   const isImg2Img = Boolean(params.initImageDataUrl);
   const isHexagonVae = Boolean(
     activeBackendLabel && /hexagon|htp/i.test(activeBackendLabel) && !/vae:cpu/i.test(activeBackendLabel)
@@ -3852,7 +3877,7 @@ export function buildSdCppImgGenPayload(options: {
         ? 640 * 640
         : 768 * 768;
   const isDitModel = selectedModel?.kind === 'dit';
-  const longEdge = Math.max(width, height);
+  const longEdge = Math.max(width, height, effOutW, effOutH);
   const autoLongEdgeThreshold = !isDitModel && hasFourGiBRam ? 1536 : 1152;
   const vaeTilingEnabled =
     effectiveVaeMode === 'on'
@@ -3881,12 +3906,12 @@ export function buildSdCppImgGenPayload(options: {
     if (hasCustomTileX) {
       vaeTilingParams.tile_size_w = Math.round(vt.tileSizeX!);
     } else if (!hasCustomRelX) {
-      vaeTilingParams.tile_size_w = pickAxisTileSize(width);
+      vaeTilingParams.tile_size_w = pickAxisTileSize(Math.max(width, effOutW));
     }
     if (hasCustomTileY) {
       vaeTilingParams.tile_size_h = Math.round(vt.tileSizeY!);
     } else if (!hasCustomRelY) {
-      vaeTilingParams.tile_size_h = pickAxisTileSize(height);
+      vaeTilingParams.tile_size_h = pickAxisTileSize(Math.max(height, effOutH));
     }
     if (typeof vt.targetOverlap === 'number' && Number.isFinite(vt.targetOverlap) && vt.targetOverlap > 0) {
       vaeTilingParams.target_overlap = vt.targetOverlap;
@@ -3905,11 +3930,35 @@ export function buildSdCppImgGenPayload(options: {
   payload.vae_tiling_params = vaeTilingParams;
 
   // Hires fix (strict upstream keys)
-  const hr = sdStudio.hiresFix;
-  if (hr.enabled === 'on') {
+  if (hiresActive) {
     const hiresObj: Record<string, unknown> = { enabled: true };
-    const upscaler = hr.upscalerModel?.trim() || (hr.upscaler && hr.upscaler !== 'default' ? hr.upscaler : '');
-    if (upscaler) hiresObj.upscaler = upscaler;
+    const rawMode = (hr.upscaler || '').trim();
+    const rawModel = (hr.upscalerModel || '').trim();
+    const isNoneLike = (v: string) => /^(none|null|off|disabled)$/i.test(v);
+    const explicitRawUpscaler = settings.sdStudio?.hiresFix?.upscaler;
+    const upscalerOmitted =
+      explicitRawUpscaler === undefined ||
+      explicitRawUpscaler === null ||
+      (typeof explicitRawUpscaler === 'string' && explicitRawUpscaler.trim() === '');
+    let upscaler = 'Latent (bicubic antialiased)';
+    if (rawMode && rawMode.toLowerCase() !== 'default' && !isNoneLike(rawMode)) {
+      if (/^(esrgan|model)$/i.test(rawMode)) {
+        upscaler =
+          rawModel && rawModel.toLowerCase() !== 'default' && !isNoneLike(rawModel)
+            ? rawModel
+            : 'Latent (bicubic antialiased)';
+      } else {
+        upscaler = rawMode;
+      }
+    } else if (
+      upscalerOmitted &&
+      rawModel &&
+      rawModel.toLowerCase() !== 'default' &&
+      !isNoneLike(rawModel)
+    ) {
+      upscaler = rawModel;
+    }
+    hiresObj.upscaler = isNoneLike(upscaler) ? 'Latent (bicubic antialiased)' : upscaler;
     if (typeof hr.scale === 'number' && Number.isFinite(hr.scale) && hr.scale > 0) {
       hiresObj.scale = hr.scale;
     }
@@ -4109,10 +4158,7 @@ function formatSdStageTimingSummary(options: {
   const teSec = Math.max(0, options.teMs) / 1000;
   const ditSec = Math.max(0, options.ditMs) / 1000;
   const vaeSec = Math.max(0, options.vaeMs) / 1000;
-  const effSteps = Math.max(1, options.steps);
-  const perStep = ditSec / effSteps;
-  const reusedTag = options.serverReused ? '(재사용)' : '';
-  return `준비/로드 ${prepSec.toFixed(1)}s${reusedTag} · TE 인코딩 ${teSec.toFixed(1)}s · DiT 샘플링 ${ditSec.toFixed(1)}s (${perStep.toFixed(1)}s/step) · VAE 디코딩 ${vaeSec.toFixed(1)}s`;
+  return `준비/로드 ${prepSec.toFixed(1)}s · TE 인코딩 ${teSec.toFixed(1)}s · DiT 샘플링 ${ditSec.toFixed(1)}s · VAE 디코딩 ${vaeSec.toFixed(1)}s`;
 }
 
 async function generateViaNativeSdCpp(options: {
@@ -4305,10 +4351,25 @@ async function generateViaNativeSdCpp(options: {
   const PREPARE_STALL_TIMEOUT_MS = 180_000;
   const isHexagonBackend = /hexagon|htp/i.test(initialBackendLabel || '');
   const activeLoraCount = activeLoras.length;
-  const pixelArea = Math.max(
-    1,
-    Math.round(settings.imgWidth || 1024) * Math.round(settings.imgHeight || 1024)
-  );
+  const baseW = Math.round(settings.imgWidth || 1024);
+  const baseH = Math.round(settings.imgHeight || 1024);
+  const hrCfg = sdStudio.hiresFix;
+  const hrEnabled = hrCfg?.enabled === 'on';
+  const hrScaleForArea =
+    typeof hrCfg?.scale === 'number' && Number.isFinite(hrCfg.scale) && hrCfg.scale > 0
+      ? hrCfg.scale
+      : 1.5;
+  const effAreaW = hrEnabled
+    ? typeof hrCfg.width === 'number' && Number.isFinite(hrCfg.width) && hrCfg.width > 0
+      ? Math.round(hrCfg.width)
+      : Math.round(baseW * hrScaleForArea)
+    : baseW;
+  const effAreaH = hrEnabled
+    ? typeof hrCfg.height === 'number' && Number.isFinite(hrCfg.height) && hrCfg.height > 0
+      ? Math.round(hrCfg.height)
+      : Math.round(baseH * hrScaleForArea)
+    : baseH;
+  const pixelArea = Math.max(1, baseW * baseH, effAreaW * effAreaH);
   const isHeavySdWorkload = activeLoraCount >= 2 || pixelArea > 1_048_576;
   const effectivePrepStallMs = isHexagonBackend
     ? (isHeavySdWorkload ? 360_000 : 240_000)
@@ -4550,11 +4611,24 @@ async function generateViaNativeSdCpp(options: {
           isFinalNativeCycle && typeof nativeStatus?.stageDitMs === 'number'
             ? Math.max(0, nativeStatus.stageDitMs)
             : 0;
+        const finalNativeHiresMs =
+          isFinalNativeCycle && typeof nativeStatus?.stageHiresMs === 'number'
+            ? Math.max(0, nativeStatus.stageHiresMs)
+            : 0;
         const finalNativeVaeMs =
           isFinalNativeCycle && typeof nativeStatus?.stageVaeMs === 'number'
             ? Math.max(0, nativeStatus.stageVaeMs)
             : 0;
-        const nativeExecSumMs = finalNativeTeMs + finalNativeDitMs + finalNativeVaeMs;
+        const finalNativeUpscaleMs =
+          isFinalNativeCycle && typeof nativeStatus?.stageUpscaleMs === 'number'
+            ? Math.max(0, nativeStatus.stageUpscaleMs)
+            : 0;
+        const nativeExecSumMs =
+          finalNativeTeMs +
+          finalNativeDitMs +
+          finalNativeHiresMs +
+          finalNativeVaeMs +
+          finalNativeUpscaleMs;
         const totalJobWallMs = Math.max(0, nowWall - jobWallStartMs);
         const teAnchorWallMs =
           teStartWallMs > 0
@@ -4600,7 +4674,7 @@ async function generateViaNativeSdCpp(options: {
               ? prepDoneWallMs - jobWallStartMs
               : 0;
         const effectivePrepMs = basePrepMs + jobPrepMs;
-        const prepLabel = `준비/로드 ${(Math.max(0, effectivePrepMs) / 1000).toFixed(1)}s${serverReused ? '(재사용)' : ''}`;
+        const prepLabel = `준비/로드 ${(Math.max(0, effectivePrepMs) / 1000).toFixed(1)}s`;
         const timingSummary = nativeThreeStage
           ? nativeThreeStage.startsWith('준비/로드')
             ? nativeThreeStage
@@ -4622,7 +4696,7 @@ async function generateViaNativeSdCpp(options: {
           step: lastSamplingTotal,
           totalSteps: lastSamplingTotal,
           percent: 100,
-          phase: `생성 완료 (${timingSummary})`,
+          phase: `생성 완료 · ${timingSummary}`,
           accelerator: nativeStatus?.backend || initialBackendLabel || undefined,
           fallbackReason: nativeStatus?.fallbackReason || initialFallbackReason || undefined,
           diagSummary: finalDiag,
@@ -5008,8 +5082,7 @@ async function generateViaNativeSdCpp(options: {
           ? prepDoneWallMs - jobWallStartMs
           : 0;
       const prepSec = String(Math.floor(Math.max(0, basePrepMs + livePrepWaitMs) / 1000));
-      const reusedTag = serverReused ? '(재사용)' : '';
-      const liveTimingParts: string[] = [`준비/로드 ${prepSec}s${reusedTag}`];
+      const liveTimingParts: string[] = [`준비/로드 ${prepSec}s`];
       const liveTeMs =
         nativeTeMsForJob > 0
           ? nativeTeMsForJob
@@ -5034,11 +5107,7 @@ async function generateViaNativeSdCpp(options: {
               : 0;
         if (liveDitMs > 0) {
           const liveDitSecFloor = Math.floor(liveDitMs / 1000);
-          const perStepStr =
-            lastSamplingStep > 0
-              ? ` (${(liveDitSecFloor / lastSamplingStep).toFixed(1)}s/step)`
-              : '';
-          liveTimingParts.push(`DiT 샘플링 ${liveDitSecFloor}s${perStepStr}`);
+          liveTimingParts.push(`DiT 샘플링 ${liveDitSecFloor}s`);
         }
       }
       if (isPostSamplingStage) {
@@ -5121,12 +5190,25 @@ function normalizeUpscalerKey(raw: string): string {
   return base.replace(/\.(pth|safetensors|gguf|pt|bin)$/i, '').trim().toLowerCase();
 }
 
-function extractSdCppUpscalers(caps: Record<string, unknown> | null): SdCppUpscalerEntry[] {
+const NON_MODEL_UPSCALER_RE =
+  /^(none|null|off|disabled|default|model|lanczos|nearest|bilinear|bicubic|latent(\s*\(.*\))?)$/i;
+
+function isNonModelUpscalerName(rawName: string): boolean {
+  const trimmed = String(rawName || '').trim();
+  if (!trimmed) return true;
+  if (NON_MODEL_UPSCALER_RE.test(trimmed)) return true;
+  const stem = normalizeUpscalerKey(trimmed);
+  return !stem || NON_MODEL_UPSCALER_RE.test(stem);
+}
+
+export function extractSdCppUpscalers(caps: Record<string, unknown> | null): SdCppUpscalerEntry[] {
   if (!caps || !Array.isArray(caps.upscalers)) return [];
   const out: SdCppUpscalerEntry[] = [];
   for (const raw of caps.upscalers as unknown[]) {
     if (typeof raw === 'string' && raw.trim()) {
-      out.push({ name: raw.trim() });
+      const name = raw.trim();
+      if (isNonModelUpscalerName(name)) continue;
+      out.push({ name });
     } else if (raw && typeof raw === 'object') {
       const obj = raw as {
         name?: unknown;
@@ -5134,13 +5216,16 @@ function extractSdCppUpscalers(caps: Record<string, unknown> | null): SdCppUpsca
         display_path?: unknown;
         upscale_factor?: unknown;
         scale?: unknown;
+        model?: unknown;
+        image_upscale?: unknown;
       };
+      if (obj.model === false || obj.image_upscale === false) continue;
       const name =
         (typeof obj.name === 'string' && obj.name.trim()) ||
         (typeof obj.display_path === 'string' && obj.display_path.trim()) ||
         (typeof obj.path === 'string' && obj.path.trim()) ||
         '';
-      if (!name) continue;
+      if (!name || isNonModelUpscalerName(name)) continue;
       const rawScale =
         typeof obj.upscale_factor === 'number'
           ? obj.upscale_factor
@@ -5237,7 +5322,7 @@ async function applyRemoteSdApiAutoUpscale(options: {
       : 'R-ESRGAN 4x+');
   try {
     params.onProgress?.({
-      phase: `자동 업스케일 (×${targetScale}) 처리 중...`,
+      phase: `자동 업스케일 ×${targetScale} 처리 중...`,
       percent: 96,
     });
     const upscaleImageB64 = await resolveImageSourceToBase64(result.dataUrl);
@@ -5269,7 +5354,7 @@ async function applyRemoteSdApiAutoUpscale(options: {
         ...(dims ? { width: dims.width, height: dims.height } : {}),
         timingSummary: appendUpscaleNoteToTiming(
           result.timingSummary,
-          `업스케일 ×${targetScale} (${selectedUpscaler})`
+          `업스케일 ×${targetScale} · ${selectedUpscaler}`
         ),
       };
     }
@@ -5302,7 +5387,7 @@ export async function applyLocalSdCppAutoUpscale(options: {
   } = options;
   const targetScale: 2 | 4 = sdStudio.autoUpscaleScale === 4 ? 4 : 2;
   params.onProgress?.({
-    phase: `자동 업스케일 (×${targetScale}) 처리 중...`,
+    phase: `자동 업스케일 ×${targetScale} 처리 중...`,
     percent: 95,
   });
 
@@ -5324,7 +5409,11 @@ export async function applyLocalSdCppAutoUpscale(options: {
 
   const configuredRaw = (sdStudio.hiresFix?.upscalerModel || '').trim();
   const configuredValid =
-    configuredRaw && configuredRaw.toLowerCase() !== 'default' ? configuredRaw : '';
+    configuredRaw &&
+    configuredRaw.toLowerCase() !== 'default' &&
+    !isNonModelUpscalerName(configuredRaw)
+      ? configuredRaw
+      : '';
 
   let matchedUpscaler: SdCppUpscalerEntry | null = null;
   if (availableUpscalers.length > 0) {
@@ -5339,6 +5428,15 @@ export async function applyLocalSdCppAutoUpscale(options: {
               (wantKey && normalizeUpscalerKey(c) === wantKey)
           );
         }) || availableUpscalers[0];
+    } else if (isNativeLoopbackSd && availableUpscalers.length >= 2) {
+      const lightweight = availableUpscalers.find((u) => {
+        const probe = `${u.name} ${u.displayPath || ''} ${u.path || ''}`;
+        return (
+          /(anime_6b|[_-]6b\b|fast|small|compact|tiny)/i.test(probe) &&
+          !/x2plus/i.test(probe)
+        );
+      });
+      matchedUpscaler = lightweight || availableUpscalers[0];
     } else {
       matchedUpscaler = availableUpscalers[0];
     }
@@ -5354,7 +5452,7 @@ export async function applyLocalSdCppAutoUpscale(options: {
           : inferUpscalerNativeScale(matchedUpscaler.name);
       const repeats = modelScale === 2 && targetScale === 4 ? 2 : 1;
       const tileSize = resolveLocalSdCppUpscaleTileSize(sdStudio.hiresFix?.tileSize, availRamMb);
-      const preferIntermediateWebp = Boolean(isNativeLoopbackSd) && modelScale > targetScale;
+      const preferIntermediateWebp = Boolean(isNativeLoopbackSd);
 
       const sendUpscaleRequest = (format: 'webp' | 'png') =>
         resolveRemoteOrJsonCall({
@@ -5363,7 +5461,7 @@ export async function applyLocalSdCppAutoUpscale(options: {
           token,
           payload: {
             image: upscaleImageB64,
-            upscaler: configuredValid ? matchedUpscaler.name : '',
+            upscaler: matchedUpscaler.name,
             repeats,
             tile_size: tileSize,
             output_format: format,
@@ -5373,6 +5471,7 @@ export async function applyLocalSdCppAutoUpscale(options: {
           signal: params.signal,
         });
 
+      const upscaleStartedAt = Date.now();
       let upscaleRes: Awaited<ReturnType<typeof resolveRemoteOrJsonCall>>;
       if (preferIntermediateWebp) {
         try {
@@ -5421,12 +5520,10 @@ export async function applyLocalSdCppAutoUpscale(options: {
             }
           }
         }
-        const upscalerLabel = normalizeUpscalerKey(matchedUpscaler.name)
-          ? matchedUpscaler.name.replace(/\.(pth|safetensors|gguf)$/i, '')
-          : matchedUpscaler.name;
-        const note = `ESRGAN ×${targetScale} (${upscalerLabel})`;
+        const upscaleSec = Math.max(0.1, (Date.now() - upscaleStartedAt) / 1000);
+        const note = `업스케일 ${upscaleSec.toFixed(1)}s · ×${targetScale}`;
         params.onProgress?.({
-          phase: `자동 업스케일 완료 (×${targetScale} · ${upscalerLabel})`,
+          phase: `자동 업스케일 완료 · ×${targetScale}`,
           percent: 100,
         });
         return {
@@ -5458,7 +5555,7 @@ export async function applyLocalSdCppAutoUpscale(options: {
         targetH
       );
       if (resampled) {
-        const fallbackMsg = '기본 업스케일 적용됨 (ESRGAN 모델 설치 시 초해상도 활성화)';
+        const fallbackMsg = `리사이즈 ×${targetScale}`;
         params.onProgress?.({
           phase: fallbackMsg,
           percent: 100,
@@ -5474,7 +5571,7 @@ export async function applyLocalSdCppAutoUpscale(options: {
           height: resampled.height,
           timingSummary: appendUpscaleNoteToTiming(
             result.timingSummary,
-            `기본 업스케일 ×${targetScale} (ESRGAN 미설치)`
+            `리사이즈 ×${targetScale}`
           ),
         };
       }
@@ -5639,7 +5736,7 @@ async function generateViaLanaLocalSd(
       result = await generateViaSdApi(targetBase, settings, params, 'sd', token);
     }
 
-    if (sdStudio.autoUpscale && !params.signal?.aborted) {
+    if (sdStudio.autoUpscale && sdStudio.hiresFix?.enabled !== 'on' && !params.signal?.aborted) {
       if (caps) {
         result = await applyLocalSdCppAutoUpscale({
           result,
@@ -5684,14 +5781,14 @@ async function generateViaLanaLocalSd(
       ) {
         const hexErrBrief = firstMsg.split('\n')[0].slice(0, 120);
         params.onProgress?.({
-          fallbackReason: `Hexagon HTP 폴백 (${hexErrBrief})`,
-          phase: `Hexagon NPU(HTP) 오류 감지(${hexErrBrief}) — Adreno OpenCL GPU 백엔드로 폴백 재시도 중...`,
+          fallbackReason: `Hexagon NPU 전환 · ${hexErrBrief}`,
+          phase: 'Hexagon NPU 오류 감지 — Adreno OpenCL GPU 백엔드로 전환 재시도 중...',
         });
         await KoraOnDevice.stopSdServer().catch(() => {});
         try {
           return await runSdGenerationOnce({
             forceBackend: 'opencl',
-            explicitFallbackReason: `Hexagon HTP 폴백: ${hexErrBrief}`,
+            explicitFallbackReason: `Hexagon NPU 전환 · ${hexErrBrief}`,
           });
         } catch (oclFallbackErr) {
           if (oclFallbackErr instanceof Error && oclFallbackErr.name === 'AbortError') throw oclFallbackErr;
