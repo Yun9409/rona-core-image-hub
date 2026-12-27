@@ -3689,6 +3689,7 @@ export function buildSdCppImgGenPayload(options: {
   selectedModel: ReturnType<typeof getSelectedSdModelConfig>;
   resolvedLoras: Array<{ path: string; multiplier: number }>;
   availableLoras?: Array<SdCppAvailableLoraEntry | string>;
+  availableUpscalers?: SdCppUpscalerEntry[];
   availRamMb?: number;
   totalRamMb?: number;
   serverReused?: boolean;
@@ -3702,6 +3703,7 @@ export function buildSdCppImgGenPayload(options: {
     selectedModel,
     resolvedLoras,
     availableLoras,
+    availableUpscalers,
     availRamMb,
     totalRamMb,
     serverReused,
@@ -3929,36 +3931,22 @@ export function buildSdCppImgGenPayload(options: {
   }
   payload.vae_tiling_params = vaeTilingParams;
 
-  // Hires fix (strict upstream keys)
+  // Hires fix (strict upstream keys: sd-server common.cpp requires pure model stem without path or extension)
   if (hiresActive) {
     const hiresObj: Record<string, unknown> = { enabled: true };
     const rawMode = (hr.upscaler || '').trim();
     const rawModel = (hr.upscalerModel || '').trim();
-    const isNoneLike = (v: string) => /^(none|null|off|disabled)$/i.test(v);
     const explicitRawUpscaler = settings.sdStudio?.hiresFix?.upscaler;
     const upscalerOmitted =
       explicitRawUpscaler === undefined ||
       explicitRawUpscaler === null ||
       (typeof explicitRawUpscaler === 'string' && explicitRawUpscaler.trim() === '');
-    let upscaler = 'Latent (bicubic antialiased)';
-    if (rawMode && rawMode.toLowerCase() !== 'default' && !isNoneLike(rawMode)) {
-      if (/^(esrgan|model)$/i.test(rawMode)) {
-        upscaler =
-          rawModel && rawModel.toLowerCase() !== 'default' && !isNoneLike(rawModel)
-            ? rawModel
-            : 'Latent (bicubic antialiased)';
-      } else {
-        upscaler = rawMode;
-      }
-    } else if (
-      upscalerOmitted &&
-      rawModel &&
-      rawModel.toLowerCase() !== 'default' &&
-      !isNoneLike(rawModel)
-    ) {
-      upscaler = rawModel;
-    }
-    hiresObj.upscaler = isNoneLike(upscaler) ? 'Latent (bicubic antialiased)' : upscaler;
+    hiresObj.upscaler = resolveSafeSdCppHiresUpscaler({
+      rawMode,
+      rawModel,
+      upscalerOmitted,
+      availableUpscalers,
+    });
     if (typeof hr.scale === 'number' && Number.isFinite(hr.scale) && hr.scale > 0) {
       hiresObj.scale = hr.scale;
     }
@@ -4218,6 +4206,7 @@ async function generateViaNativeSdCpp(options: {
     (l) => l.enabled !== false && Number.isFinite(l.weight) && l.weight !== 0
   );
   const availableLoras = collectSdCppAvailableLoras(capabilities);
+  const availableUpscalers = extractSdCppUpscalers(capabilities);
   const resolvedLoras =
     activeLoras.length > 0
       ? await buildSdCppLoraPayloadList(rootBase, activeLoras, token, extraHeaders, capabilities)
@@ -4245,6 +4234,7 @@ async function generateViaNativeSdCpp(options: {
     selectedModel,
     resolvedLoras,
     availableLoras,
+    availableUpscalers,
     availRamMb,
     totalRamMb,
     serverReused,
@@ -5182,23 +5172,116 @@ function inferUpscalerNativeScale(nameOrPath: string): 2 | 4 {
   return 4;
 }
 
-function normalizeUpscalerKey(raw: string): string {
+function stripUpscalerPathAndExt(raw: string): string {
   const base = String(raw || '')
     .trim()
     .split(/[\\/]/)
     .pop() || '';
-  return base.replace(/\.(pth|safetensors|gguf|pt|bin)$/i, '').trim().toLowerCase();
+  return base.replace(/\.(pth|safetensors|gguf|ckpt|pt|bin|sft)$/i, '').trim();
 }
+
+function normalizeUpscalerKey(raw: string): string {
+  return stripUpscalerPathAndExt(raw).toLowerCase();
+}
+
+const BUILTIN_SDCPP_HIRES_UPSCALERS: Record<string, string> = {
+  lanczos: 'Lanczos',
+  nearest: 'Nearest',
+  latent: 'Latent',
+  'latent (nearest)': 'Latent (nearest)',
+  'latent (nearest-exact)': 'Latent (nearest-exact)',
+  'latent (antialiased)': 'Latent (antialiased)',
+  'latent (bicubic)': 'Latent (bicubic)',
+  'latent (bicubic antialiased)': 'Latent (bicubic antialiased)',
+};
 
 const NON_MODEL_UPSCALER_RE =
   /^(none|null|off|disabled|default|model|lanczos|nearest|bilinear|bicubic|latent(\s*\(.*\))?)$/i;
+
+const INVALID_DIFFUSION_NON_UPSCALER_RE =
+  /^(?:diffusion_pytorch_model|pytorch_model|model|unet|vae|ae|taesd|clip[_-]?[lg]?|t5[_-]?xxl|lora|adapter_model)(?:[._-].*)?$/i;
 
 function isNonModelUpscalerName(rawName: string): boolean {
   const trimmed = String(rawName || '').trim();
   if (!trimmed) return true;
   if (NON_MODEL_UPSCALER_RE.test(trimmed)) return true;
   const stem = normalizeUpscalerKey(trimmed);
-  return !stem || NON_MODEL_UPSCALER_RE.test(stem);
+  if (!stem || NON_MODEL_UPSCALER_RE.test(stem)) return true;
+  if (INVALID_DIFFUSION_NON_UPSCALER_RE.test(stem)) return true;
+  return false;
+}
+
+/**
+ * Guarantees sd-server `hires.upscaler` satisfies stable-diffusion.cpp `common.cpp:2144`:
+ * either a built-in interpolator (Latent/Lanczos/Nearest) or a pure installed ESRGAN model stem
+ * with NO path separators and NO file extension.
+ */
+export function resolveSafeSdCppHiresUpscaler(options: {
+  rawMode?: string;
+  rawModel?: string;
+  upscalerOmitted?: boolean;
+  availableUpscalers?: SdCppUpscalerEntry[];
+}): string {
+  const fallback = 'Latent (bicubic antialiased)';
+  const isNoneLike = (v: string) => /^(none|null|off|disabled)$/i.test(v);
+  const rawMode = (options.rawMode || '').trim();
+  const rawModel = (options.rawModel || '').trim();
+  const available = Array.isArray(options.availableUpscalers) ? options.availableUpscalers : undefined;
+
+  let candidate = '';
+  let wantsEsrganModel = false;
+  if (rawMode && rawMode.toLowerCase() !== 'default' && !isNoneLike(rawMode)) {
+    const builtin = BUILTIN_SDCPP_HIRES_UPSCALERS[rawMode.toLowerCase()];
+    if (builtin) return builtin;
+    if (/^(esrgan|model)$/i.test(rawMode)) {
+      wantsEsrganModel = true;
+      candidate = rawModel && rawModel.toLowerCase() !== 'default' && !isNoneLike(rawModel) ? rawModel : '';
+    } else {
+      wantsEsrganModel = true;
+      candidate = rawMode;
+    }
+  } else if (
+    options.upscalerOmitted &&
+    rawModel &&
+    rawModel.toLowerCase() !== 'default' &&
+    !isNoneLike(rawModel)
+  ) {
+    const builtin = BUILTIN_SDCPP_HIRES_UPSCALERS[rawModel.toLowerCase()];
+    if (builtin) return builtin;
+    wantsEsrganModel = true;
+    candidate = rawModel;
+  }
+
+  if (!wantsEsrganModel) return fallback;
+
+  const pickPureStem = (raw: string): string => {
+    if (!raw || isNonModelUpscalerName(raw)) return '';
+    const stem = stripUpscalerPathAndExt(raw);
+    // Reject any residual path separators or dot-extensions so sd-server common.cpp never returns 400
+    if (!stem || /[\\/]/.test(stem) || /\.[a-z0-9]{2,12}$/i.test(stem)) return '';
+    return stem;
+  };
+
+  if (available !== undefined) {
+    const validAvailable = available
+      .map((u) => ({ entry: u, stem: pickPureStem(u.name || u.displayPath || u.path || '') }))
+      .filter((x) => Boolean(x.stem));
+    if (validAvailable.length === 0) {
+      return fallback;
+    }
+    if (candidate) {
+      const wantKey = normalizeUpscalerKey(candidate);
+      const matched = validAvailable.find(
+        (x) =>
+          x.stem.toLowerCase() === wantKey ||
+          x.entry.name.toLowerCase() === candidate.toLowerCase()
+      );
+      if (matched) return matched.stem;
+    }
+    return validAvailable[0].stem;
+  }
+
+  return pickPureStem(candidate) || fallback;
 }
 
 export function extractSdCppUpscalers(caps: Record<string, unknown> | null): SdCppUpscalerEntry[] {
