@@ -290,7 +290,7 @@ describe('@rona/core-image-hub SD pipeline optimization (v1.0.15)', () => {
       availRamMb: 6144,
       isNativeLoopback: true,
     });
-    assert.equal(ckptHiresEsrgan.hires.upscaler, 'RealESRGAN_x4plus.pth');
+    assert.equal(ckptHiresEsrgan.hires.upscaler, 'RealESRGAN_x4plus');
     assert.equal(ckptHiresEsrgan.preview, 'tae');
     assert.equal(ckptHiresEsrgan.preview_interval, 20);
 

@@ -4300,79 +4300,82 @@ async function generateViaNativeSdCpp(options: {
   }
   activeNativeSdCppJob = { rootBase, jobId, token };
 
-  const pollUrl = submitData?.poll_url?.startsWith('http')
-    ? submitData.poll_url
-    : `${rootBase}${submitData?.poll_url || `/sdcpp/v1/jobs/${jobId}`}`;
-
   let cancelSent = false;
+  let abortListenerAttached = false;
   const onAbortJob = () => {
     if (cancelSent) return;
     cancelSent = true;
     void cancelNativeSdCppJobWithRetry(rootBase, jobId, token, extraHeaders);
   };
-  if (params.signal) {
-    if (params.signal.aborted) {
-      onAbortJob();
-      throw createAbortError();
-    }
-    params.signal.addEventListener('abort', onAbortJob, { once: true });
-  }
-
-  let lastPreviewDataUrl: string | undefined;
-  let lastPreviewStepKey = '';
-  let lastProgressSignature = '';
-  let cachedNativeStatus: Awaited<ReturnType<typeof KoraOnDevice.getSdServerStatus>> | null = preSubmitStatus;
-  let lastPollHttpStatus: number | undefined;
-  let pollTick = 0;
-  let consecutiveHttpErrors = 0;
-  const POLL_INTERVAL_MS = 450;
-  const expectedSamplingSteps = Math.max(1, Math.round(settings.imgSteps || 20));
-  let lastSamplingStep = 0;
-  let lastSamplingTotal = expectedSamplingSteps;
-  let hasEnteredSampling = false;
-  const jobWallStartMs = Date.now();
-  const basePrepMs = prepMs + Math.max(0, jobWallStartMs - fnEnterWallMs);
-  let lastForwardProgressMs = jobWallStartMs;
-  let lastProgressKey = '';
-  let consecutiveNativeErrorTicks = 0;
-  let prepDoneWallMs = 0;
-  let teStartWallMs = 0;
-  const OPENCL_KERNEL_LOAD_TIMEOUT_MS = 75_000;
-  const PREPARE_STALL_TIMEOUT_MS = 180_000;
-  const isHexagonBackend = /hexagon|htp/i.test(initialBackendLabel || '');
-  const activeLoraCount = activeLoras.length;
-  const baseW = Math.round(settings.imgWidth || 1024);
-  const baseH = Math.round(settings.imgHeight || 1024);
-  const hrCfg = sdStudio.hiresFix;
-  const hrEnabled = hrCfg?.enabled === 'on';
-  const hrScaleForArea =
-    typeof hrCfg?.scale === 'number' && Number.isFinite(hrCfg.scale) && hrCfg.scale > 0
-      ? hrCfg.scale
-      : 1.5;
-  const effAreaW = hrEnabled
-    ? typeof hrCfg.width === 'number' && Number.isFinite(hrCfg.width) && hrCfg.width > 0
-      ? Math.round(hrCfg.width)
-      : Math.round(baseW * hrScaleForArea)
-    : baseW;
-  const effAreaH = hrEnabled
-    ? typeof hrCfg.height === 'number' && Number.isFinite(hrCfg.height) && hrCfg.height > 0
-      ? Math.round(hrCfg.height)
-      : Math.round(baseH * hrScaleForArea)
-    : baseH;
-  const pixelArea = Math.max(1, baseW * baseH, effAreaW * effAreaH);
-  const isHeavySdWorkload = activeLoraCount >= 2 || pixelArea > 1_048_576;
-  const effectivePrepStallMs = isHexagonBackend
-    ? (isHeavySdWorkload ? 360_000 : 240_000)
-    : (isHeavySdWorkload ? 240_000 : PREPARE_STALL_TIMEOUT_MS);
-  let samplingStartWallMs = 0;
-  let lastSamplingStepWallMs = 0;
-  let postSamplingStartWallMs = 0;
-  let polledTeMs = 0;
-  let polledDitMs = 0;
-  let polledVaeMs = 0;
-  let maxReportedPercent = 0;
 
   try {
+    const pollUrl = submitData?.poll_url?.startsWith('http')
+      ? submitData.poll_url
+      : `${rootBase}${submitData?.poll_url || `/sdcpp/v1/jobs/${jobId}`}`;
+
+    if (params.signal) {
+      if (params.signal.aborted) {
+        onAbortJob();
+        throw createAbortError();
+      }
+      params.signal.addEventListener('abort', onAbortJob, { once: true });
+      abortListenerAttached = true;
+    }
+
+    let lastPreviewDataUrl: string | undefined;
+    let lastPreviewStepKey = '';
+    let lastProgressSignature = '';
+    let cachedNativeStatus: Awaited<ReturnType<typeof KoraOnDevice.getSdServerStatus>> | null = preSubmitStatus;
+    let lastPollHttpStatus: number | undefined;
+    let pollTick = 0;
+    let consecutiveHttpErrors = 0;
+    const POLL_INTERVAL_MS = 450;
+    const expectedSamplingSteps = Math.max(1, Math.round(settings.imgSteps || 20));
+    let lastSamplingStep = 0;
+    let lastSamplingTotal = expectedSamplingSteps;
+    let hasEnteredSampling = false;
+    const jobWallStartMs = Date.now();
+    const basePrepMs = prepMs + Math.max(0, jobWallStartMs - fnEnterWallMs);
+    let lastForwardProgressMs = jobWallStartMs;
+    let lastProgressKey = '';
+    let consecutiveNativeErrorTicks = 0;
+    let prepDoneWallMs = 0;
+    let teStartWallMs = 0;
+    const OPENCL_KERNEL_LOAD_TIMEOUT_MS = 75_000;
+    const PREPARE_STALL_TIMEOUT_MS = 180_000;
+    const isHexagonBackend = /hexagon|htp/i.test(initialBackendLabel || '');
+    const activeLoraCount = activeLoras.length;
+    const baseW = Math.round(settings.imgWidth || 1024);
+    const baseH = Math.round(settings.imgHeight || 1024);
+    const hrCfg = sdStudio.hiresFix;
+    const hrEnabled = hrCfg?.enabled === 'on';
+    const hrScaleForArea =
+      typeof hrCfg?.scale === 'number' && Number.isFinite(hrCfg.scale) && hrCfg.scale > 0
+        ? hrCfg.scale
+        : 1.5;
+    const effAreaW = hrEnabled
+      ? typeof hrCfg.width === 'number' && Number.isFinite(hrCfg.width) && hrCfg.width > 0
+        ? Math.round(hrCfg.width)
+        : Math.round(baseW * hrScaleForArea)
+      : baseW;
+    const effAreaH = hrEnabled
+      ? typeof hrCfg.height === 'number' && Number.isFinite(hrCfg.height) && hrCfg.height > 0
+        ? Math.round(hrCfg.height)
+        : Math.round(baseH * hrScaleForArea)
+      : baseH;
+    const pixelArea = Math.max(1, baseW * baseH, effAreaW * effAreaH);
+    const isHeavySdWorkload = activeLoraCount >= 2 || pixelArea > 1_048_576;
+    const effectivePrepStallMs = isHexagonBackend
+      ? (isHeavySdWorkload ? 360_000 : 240_000)
+      : (isHeavySdWorkload ? 240_000 : PREPARE_STALL_TIMEOUT_MS);
+    let samplingStartWallMs = 0;
+    let lastSamplingStepWallMs = 0;
+    let postSamplingStartWallMs = 0;
+    let polledTeMs = 0;
+    let polledDitMs = 0;
+    let polledVaeMs = 0;
+    let maxReportedPercent = 0;
+
     while (true) {
       if (params.signal?.aborted) {
         onAbortJob();
@@ -5151,8 +5154,11 @@ async function generateViaNativeSdCpp(options: {
       await new Promise((r) => setTimeout(r, pollWaitMs));
     }
   } finally {
-    if (params.signal) {
+    if (abortListenerAttached && params.signal) {
       params.signal.removeEventListener('abort', onAbortJob);
+    }
+    if (activeNativeSdCppJob?.jobId === jobId) {
+      activeNativeSdCppJob = null;
     }
   }
 }
