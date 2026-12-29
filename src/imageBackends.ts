@@ -71,7 +71,8 @@ import {
   sanitizeBearerToken,
   sendLocalLlmChat,
 } from './localBackends';
-import { imageHubNativeBridge } from './adapters';
+import { getImageHubAdapters, imageHubNativeBridge } from './adapters';
+import type { SdServerRuntimeStatus } from './nativeBridge';
 const {
   getLocalSdAuthToken,
   isNativeAndroidApp,
@@ -3607,6 +3608,52 @@ async function ensureEmbeddedLocalSdServer(
     });
   }
 
+  // MS-15: Cache verified ready state immediately after startSdServer so job submission skips redundant pre-submit status waits
+  const startTimingCycleId =
+    typeof (startRes as { timingCycleId?: number } | undefined)?.timingCycleId === 'number'
+      ? (startRes as { timingCycleId?: number }).timingCycleId!
+      : undefined;
+  const currentAdapterRef = getImageHubAdapters().native.KoraOnDevice;
+  const prevCached =
+    cachedNativeSdReadyState &&
+    cachedNativeSdReadyState.adapterRef === currentAdapterRef &&
+    cachedNativeSdReadyState.rootBase === rootBase
+      ? cachedNativeSdReadyState
+      : null;
+  const seedCycleId =
+    startTimingCycleId !== undefined
+      ? startTimingCycleId
+      : startRes?.reused
+        ? prevCached?.timingCycleId ?? -1
+        : 0;
+  if (seedCycleId >= 0) {
+    cachedNativeSdReadyState = {
+      adapterRef: currentAdapterRef,
+      rootBase,
+      updatedAt: Date.now(),
+      timingCycleId: seedCycleId,
+      status: {
+        ...(prevCached?.status || ({} as SdServerRuntimeStatus)),
+        running: true,
+        exitCode: -1,
+        crashReason: '',
+        port: startRes?.port || port,
+        baseUrl: startRes?.baseUrl || rootBase,
+        backend: startRes?.backend || prevCached?.status.backend || '',
+        fallbackReason: startRes?.fallbackReason || undefined,
+        diagSummary: startRes?.diagSummary || prevCached?.status.diagSummary,
+        modelName: startRes?.modelName || selectedModel?.name || settings.sdModelName || '',
+        loadedComponents: prevCached?.status.loadedComponents || '',
+        stage: 'ready',
+        timingCycleId: seedCycleId,
+        availRamMb: startRes?.availRamMb ?? prevCached?.status.availRamMb,
+        totalRamMb: startRes?.totalRamMb ?? prevCached?.status.totalRamMb,
+        lastLog: prevCached?.status.lastLog || '',
+        logTail: prevCached?.status.logTail || '',
+      },
+    };
+  }
+
   return {
     token,
     backendLabel: startRes?.backend,
@@ -3817,7 +3864,7 @@ export function buildSdCppImgGenPayload(options: {
     batch_count: Math.max(1, Math.min(8, Math.round(params.batchCount ?? 1))),
     embed_image_metadata: true,
     output_format: 'png',
-    output_compression: 100,
+    output_compression: 25,
     preview: effectivePreview,
     preview_interval: effectivePreviewInterval,
     sample_params: sampleParams,
@@ -4098,17 +4145,102 @@ async function cancelNativeSdCppJobWithRetry(
   }
 }
 
+export const NATIVE_SD_BASE_POLL_INTERVAL_MS = 260;
+export const NATIVE_SD_FINAL_POLL_INTERVAL_MS = 150;
+
+export function resolveNativeSdPollIntervalMs(options: {
+  percent: number;
+  hasEnteredSampling: boolean;
+  isPostSamplingStage: boolean;
+  idleForwardMs: number;
+  stage?: string;
+}): number {
+  const stageLower = (options.stage || '').toLowerCase();
+  const isFinalPhase =
+    options.isPostSamplingStage ||
+    options.percent >= 85 ||
+    stageLower === 'vae_decode' ||
+    stageLower === 'tiling' ||
+    stageLower === 'upscaling' ||
+    stageLower === 'encoding' ||
+    stageLower === 'postprocess' ||
+    stageLower === 'decode';
+  if (isFinalPhase) {
+    return NATIVE_SD_FINAL_POLL_INTERVAL_MS;
+  }
+  if (options.hasEnteredSampling) {
+    return NATIVE_SD_BASE_POLL_INTERVAL_MS;
+  }
+  if (options.idleForwardMs >= 2500) {
+    return 600;
+  }
+  return NATIVE_SD_BASE_POLL_INTERVAL_MS;
+}
+
+export function resolveResidualDrainDelayMs(attempt: number): number {
+  if (attempt <= 0) return 100;
+  if (attempt === 1) return 150;
+  return 250;
+}
+
+interface CachedNativeSdReadyState {
+  adapterRef: unknown;
+  rootBase: string;
+  updatedAt: number;
+  timingCycleId: number;
+  status: SdServerRuntimeStatus;
+}
+
+const NATIVE_SD_READY_CACHE_TTL_MS = 60_000;
+let cachedNativeSdReadyState: CachedNativeSdReadyState | null = null;
+
+export function invalidateNativeSdReadyCache(): void {
+  cachedNativeSdReadyState = null;
+}
+
+function updateCachedNativeSdReadyState(
+  rootBase: string,
+  status: SdServerRuntimeStatus | null | undefined
+): void {
+  if (!status) return;
+  if (!status.running) {
+    invalidateNativeSdReadyCache();
+    return;
+  }
+  const adapterRef = getImageHubAdapters().native.KoraOnDevice;
+  const prevCycleId =
+    cachedNativeSdReadyState &&
+    cachedNativeSdReadyState.adapterRef === adapterRef &&
+    cachedNativeSdReadyState.rootBase === rootBase
+      ? cachedNativeSdReadyState.timingCycleId
+      : -1;
+  const nextCycleId =
+    typeof status.timingCycleId === 'number' ? status.timingCycleId : prevCycleId;
+  if (nextCycleId < 0) return;
+  cachedNativeSdReadyState = {
+    adapterRef,
+    rootBase,
+    updatedAt: Date.now(),
+    timingCycleId: nextCycleId,
+    status: {
+      ...status,
+      timingCycleId: nextCycleId,
+    },
+  };
+}
+
 async function drainResidualNativeSdCppJob(
   rootBase: string,
   token: string,
   extraHeaders: Record<string, string>,
   signal?: AbortSignal
-): Promise<void> {
+): Promise<boolean> {
   const residual = activeNativeSdCppJob;
-  if (!residual || residual.rootBase !== rootBase || !residual.jobId) return;
+  if (!residual || residual.rootBase !== rootBase || !residual.jobId) return false;
   const effToken = token || residual.token;
   await cancelNativeSdCppJobWithRetry(rootBase, residual.jobId, effToken, extraHeaders);
-  for (let i = 0; i < 6; i += 1) {
+  const MAX_DRAIN_ATTEMPTS = 7;
+  for (let i = 0; i < MAX_DRAIN_ATTEMPTS; i += 1) {
     if (signal?.aborted) break;
     try {
       const check = await resolveRemoteOrJsonCall({
@@ -4127,11 +4259,14 @@ async function drainResidualNativeSdCppJob(
     } catch {
       break;
     }
-    await new Promise((r) => setTimeout(r, 400));
+    if (i < MAX_DRAIN_ATTEMPTS - 1) {
+      await new Promise((r) => setTimeout(r, resolveResidualDrainDelayMs(i)));
+    }
   }
   if (activeNativeSdCppJob?.jobId === residual.jobId) {
     activeNativeSdCppJob = null;
   }
+  return true;
 }
 
 function formatSdStageTimingSummary(options: {
@@ -4212,15 +4347,17 @@ async function generateViaNativeSdCpp(options: {
       ? await buildSdCppLoraPayloadList(rootBase, activeLoras, token, extraHeaders, capabilities)
       : [];
 
-  const resolvedInitImg = params.initImageDataUrl
-    ? await resolveImageSourceToBase64(params.initImageDataUrl)
-    : undefined;
-  const resolvedControlImg = params.sdControlNetImageDataUrl
-    ? await resolveImageSourceToBase64(params.sdControlNetImageDataUrl)
-    : undefined;
-  const resolvedIpImg = params.sdIpAdapterImageDataUrl
-    ? await resolveImageSourceToBase64(params.sdIpAdapterImageDataUrl)
-    : undefined;
+  const [resolvedInitImg, resolvedControlImg, resolvedIpImg] = await Promise.all([
+    params.initImageDataUrl
+      ? resolveImageSourceToBase64(params.initImageDataUrl)
+      : Promise.resolve(undefined),
+    params.sdControlNetImageDataUrl
+      ? resolveImageSourceToBase64(params.sdControlNetImageDataUrl)
+      : Promise.resolve(undefined),
+    params.sdIpAdapterImageDataUrl
+      ? resolveImageSourceToBase64(params.sdIpAdapterImageDataUrl)
+      : Promise.resolve(undefined),
+  ]);
 
   const payload = buildSdCppImgGenPayload({
     settings,
@@ -4242,11 +4379,31 @@ async function generateViaNativeSdCpp(options: {
     isNativeLoopback,
   });
 
-  await drainResidualNativeSdCppJob(rootBase, token, extraHeaders, params.signal);
+  const hadResidualJob = await drainResidualNativeSdCppJob(
+    rootBase,
+    token,
+    extraHeaders,
+    params.signal
+  );
 
-  const preSubmitStatus = isNativeLoopback
-    ? await KoraOnDevice.getSdServerStatus().catch(() => null)
-    : null;
+  const currentAdapterRef = getImageHubAdapters().native.KoraOnDevice;
+  const canReusePreSubmitStatus =
+    isNativeLoopback &&
+    !hadResidualJob &&
+    cachedNativeSdReadyState !== null &&
+    cachedNativeSdReadyState.adapterRef === currentAdapterRef &&
+    cachedNativeSdReadyState.rootBase === rootBase &&
+    cachedNativeSdReadyState.status.running &&
+    cachedNativeSdReadyState.timingCycleId >= 0 &&
+    Date.now() - cachedNativeSdReadyState.updatedAt < NATIVE_SD_READY_CACHE_TTL_MS;
+  const preSubmitStatus = !isNativeLoopback
+    ? null
+    : canReusePreSubmitStatus
+      ? cachedNativeSdReadyState!.status
+      : await KoraOnDevice.getSdServerStatus({ light: true }).catch(() => null);
+  if (isNativeLoopback && !canReusePreSubmitStatus && preSubmitStatus) {
+    updateCachedNativeSdReadyState(rootBase, preSubmitStatus);
+  }
   const preSubmitCycleId =
     typeof preSubmitStatus?.timingCycleId === 'number' ? preSubmitStatus.timingCycleId : -1;
 
@@ -4278,7 +4435,7 @@ async function generateViaNativeSdCpp(options: {
         /(?:409|429|busy|queue is full|다른 작업을 처리 중|요청이 너무 많)/i.test(submitMsg))
     ) {
       await drainResidualNativeSdCppJob(rootBase, token, extraHeaders, params.signal);
-      await new Promise((r) => setTimeout(r, 650));
+      await new Promise((r) => setTimeout(r, NATIVE_SD_BASE_POLL_INTERVAL_MS));
       submitRes = await resolveRemoteOrJsonCall({
         targetUrl: `${rootBase}/sdcpp/v1/img_gen`,
         method: 'POST',
@@ -4329,7 +4486,7 @@ async function generateViaNativeSdCpp(options: {
     let lastPollHttpStatus: number | undefined;
     let pollTick = 0;
     let consecutiveHttpErrors = 0;
-    const POLL_INTERVAL_MS = 450;
+    const POLL_INTERVAL_MS = NATIVE_SD_BASE_POLL_INTERVAL_MS;
     const expectedSamplingSteps = Math.max(1, Math.round(settings.imgSteps || 20));
     let lastSamplingStep = 0;
     let lastSamplingTotal = expectedSamplingSteps;
@@ -4452,6 +4609,7 @@ async function generateViaNativeSdCpp(options: {
       const liveLogText = (nativeStatus?.recentLogs || nativeStatus?.lastLog || '').trim();
 
       if (nativeStatus && !nativeStatus.running) {
+        invalidateNativeSdReadyCache();
         const baseReason =
           nativeStatus.crashReason ||
           `내장 sd-server 프로세스가 종료되었습니다 (exit ${nativeStatus.exitCode}).`;
@@ -4474,6 +4632,7 @@ async function generateViaNativeSdCpp(options: {
         if (consecutiveNativeErrorTicks >= 2) {
           await cancelNativeSdCppJobWithRetry(rootBase, jobId, token, extraHeaders);
           const finalErrSt = await KoraOnDevice.getSdServerStatus().catch(() => nativeStatus);
+          invalidateNativeSdReadyCache();
           await KoraOnDevice.stopSdServer().catch(() => {});
           const errReason = finalErrSt?.crashReason || nativeStatus.crashReason;
           const exitSuffix =
@@ -4573,21 +4732,33 @@ async function generateViaNativeSdCpp(options: {
           throw new Error('SD 생성이 완료되었지만 결과 이미지(b64_json)가 비어 있습니다.');
         }
         if (isNativeLoopback) {
-          for (let flushAttempt = 0; flushAttempt < 4; flushAttempt++) {
-            const finalSt = await KoraOnDevice.getSdServerStatus().catch(() => cachedNativeStatus);
-            if (finalSt) {
-              nativeStatus = finalSt;
-              cachedNativeStatus = finalSt;
+          const hasCompletedTimingSummary = (
+            st: Awaited<ReturnType<typeof KoraOnDevice.getSdServerStatus>> | null
+          ): boolean =>
+            typeof st?.timingCycleId === 'number' &&
+            st.timingCycleId > preSubmitCycleId &&
+            (st.timingCycleDone === true || Boolean(st.timingSummary?.trim()));
+
+          if (!hasCompletedTimingSummary(nativeStatus)) {
+            const immediateSt = await KoraOnDevice.getSdServerStatus({ light: true }).catch(
+              () => cachedNativeStatus
+            );
+            if (immediateSt) {
+              nativeStatus = immediateSt;
+              cachedNativeStatus = immediateSt;
             }
-            const flushedCycleDone =
-              typeof nativeStatus?.timingCycleId === 'number' &&
-              nativeStatus.timingCycleId > preSubmitCycleId &&
-              (nativeStatus.timingCycleDone === true || Boolean(nativeStatus.timingSummary?.trim()));
-            if (flushedCycleDone || flushAttempt === 3) {
-              break;
+            if (!hasCompletedTimingSummary(nativeStatus) && nativeStatus?.running !== false) {
+              await new Promise((r) => setTimeout(r, 45));
+              const retrySt = await KoraOnDevice.getSdServerStatus({ light: true }).catch(
+                () => cachedNativeStatus
+              );
+              if (retrySt) {
+                nativeStatus = retrySt;
+                cachedNativeStatus = retrySt;
+              }
             }
-            await new Promise((r) => setTimeout(r, 50));
           }
+          updateCachedNativeSdReadyState(rootBase, nativeStatus);
         }
         const nowWall = Date.now();
         const isFinalNativeCycle =
@@ -4739,6 +4910,7 @@ async function generateViaNativeSdCpp(options: {
         if (activeNativeSdCppJob?.jobId === jobId) {
           activeNativeSdCppJob = null;
         }
+        invalidateNativeSdReadyCache();
         throw createAbortError();
       }
 
@@ -4746,6 +4918,7 @@ async function generateViaNativeSdCpp(options: {
         if (activeNativeSdCppJob?.jobId === jobId) {
           activeNativeSdCppJob = null;
         }
+        invalidateNativeSdReadyCache();
         if (isNativeLoopback) {
           const latestErrSt = await KoraOnDevice.getSdServerStatus().catch(() => cachedNativeStatus);
           if (latestErrSt) nativeStatus = latestErrSt;
@@ -4859,6 +5032,7 @@ async function generateViaNativeSdCpp(options: {
             ? await KoraOnDevice.getSdServerStatus().catch(() => nativeStatus)
             : nativeStatus;
           if (isNativeLoopback) {
+            invalidateNativeSdReadyCache();
             await KoraOnDevice.stopSdServer().catch(() => {});
           }
           const stalledSec = Math.round(stalledMs / 1000);
@@ -5145,12 +5319,13 @@ async function generateViaNativeSdCpp(options: {
       }
 
       const idleForwardMs = Date.now() - lastForwardProgressMs;
-      const pollWaitMs =
-        hasEnteredSampling || isPostSamplingStage
-          ? 250
-          : idleForwardMs >= 2500
-            ? 800
-            : POLL_INTERVAL_MS;
+      const pollWaitMs = resolveNativeSdPollIntervalMs({
+        percent,
+        hasEnteredSampling,
+        isPostSamplingStage,
+        idleForwardMs,
+        stage: effectiveStage,
+      });
       await new Promise((r) => setTimeout(r, pollWaitMs));
     }
   } finally {
@@ -5873,6 +6048,7 @@ async function generateViaLanaLocalSd(
           fallbackReason: `Hexagon NPU 전환 · ${hexErrBrief}`,
           phase: 'Hexagon NPU 오류 감지 — Adreno OpenCL GPU 백엔드로 전환 재시도 중...',
         });
+        invalidateNativeSdReadyCache();
         await KoraOnDevice.stopSdServer().catch(() => {});
         try {
           return await runSdGenerationOnce({
@@ -5890,6 +6066,7 @@ async function generateViaLanaLocalSd(
                 fallbackReason: oclBrief,
                 phase: 'OpenCL VAE 오류 감지 — DiT는 OpenCL 유지하고 VAE만 CPU로 재시도 중...',
               });
+              invalidateNativeSdReadyCache();
               await KoraOnDevice.stopSdServer().catch(() => {});
               try {
                 return await runSdGenerationOnce({
@@ -5905,6 +6082,7 @@ async function generateViaLanaLocalSd(
               fallbackReason: oclBrief,
               phase: `OpenCL GPU 오류 감지(${oclBrief}) — Vulkan GPU 백엔드로 폴백 재시도 중...`,
             });
+            invalidateNativeSdReadyCache();
             await KoraOnDevice.stopSdServer().catch(() => {});
             return await runSdGenerationOnce({
               forceBackend: 'vulkan',
@@ -5916,6 +6094,7 @@ async function generateViaLanaLocalSd(
             params.onProgress?.({
               phase: 'Vulkan 기본 모드 실패 — Vulkan 안전 모드(1단계)로 재시도 중...',
             });
+            invalidateNativeSdReadyCache();
             await KoraOnDevice.stopSdServer().catch(() => {});
             return await runSdGenerationOnce({
               forceBackend: 'vulkan',
@@ -5935,6 +6114,7 @@ async function generateViaLanaLocalSd(
             fallbackReason: oclErrBrief,
             phase: `OpenCL VAE 오류 감지 — DiT는 OpenCL 유지하고 VAE만 CPU로 재시도 중...`,
           });
+          invalidateNativeSdReadyCache();
           await KoraOnDevice.stopSdServer().catch(() => {});
           try {
             return await runSdGenerationOnce({
@@ -5956,6 +6136,7 @@ async function generateViaLanaLocalSd(
           fallbackReason: oclErrBrief,
           phase: `OpenCL GPU 오류 감지(${oclErrBrief}) — Vulkan GPU 백엔드로 폴백 재시도 중...`,
         });
+        invalidateNativeSdReadyCache();
         await KoraOnDevice.stopSdServer().catch(() => {});
         try {
           return await runSdGenerationOnce({
@@ -5973,6 +6154,7 @@ async function generateViaLanaLocalSd(
           params.onProgress?.({
             phase: 'Vulkan 기본 모드 실패 — Vulkan 안전 모드(1단계)로 재시도 중...',
           });
+          invalidateNativeSdReadyCache();
           await KoraOnDevice.stopSdServer().catch(() => {});
           return await runSdGenerationOnce({
             forceBackend: 'vulkan',
@@ -5988,6 +6170,7 @@ async function generateViaLanaLocalSd(
         params.onProgress?.({
           phase: 'Vulkan GPU 오류(ErrorDeviceLost) 감지 — Vulkan 안전 모드(1단계: mmap 해제·F16/MMVQ 차단)로 재시도 중...',
         });
+        invalidateNativeSdReadyCache();
         await KoraOnDevice.stopSdServer().catch(() => {});
         try {
           return await runSdGenerationOnce({
@@ -6005,6 +6188,7 @@ async function generateViaLanaLocalSd(
           params.onProgress?.({
             phase: 'Vulkan 1단계 안전 모드 실패 — Vulkan 호환 극대화 모드(2단계: 단일 노드·호스트 메모리)로 재시도 중...',
           });
+          invalidateNativeSdReadyCache();
           await KoraOnDevice.stopSdServer().catch(() => {});
           return await runSdGenerationOnce({
             forceBackend: 'vulkan',
