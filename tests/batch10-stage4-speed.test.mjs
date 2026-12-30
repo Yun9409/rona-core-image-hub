@@ -99,8 +99,8 @@ describe('Batch 10-B Stage 4 (rona-core-image-hub): MS-08, MS-13, MS-15, MS-16',
     }
   });
 
-  it('MS-13: buildSdCppImgGenPayload uses fast lossless PNG compression (output_compression: 25)', () => {
-    const payload = buildSdCppImgGenPayload({
+  it('MS-13 / Batch 12: buildSdCppImgGenPayload keeps PNG lossless default without output_compression=25 and passes quality only for JPEG/WebP', () => {
+    const pngPayload = buildSdCppImgGenPayload({
       settings: makeBaseSettings(),
       params: { prompt: 'sunlit garden' },
       usedSeed: 7,
@@ -108,8 +108,31 @@ describe('Batch 10-B Stage 4 (rona-core-image-hub): MS-08, MS-13, MS-15, MS-16',
       resolvedLoras: [],
       isNativeLoopback: true,
     });
-    assert.equal(payload.output_format, 'png');
-    assert.equal(payload.output_compression, 25);
+    assert.equal(pngPayload.output_format, 'png');
+    assert.equal('output_compression' in pngPayload, false);
+
+    const jpegPayload = buildSdCppImgGenPayload({
+      settings: makeBaseSettings(),
+      params: { prompt: 'sunlit garden' },
+      usedSeed: 7,
+      selectedModel: { kind: 'checkpoint', name: 'SDXL' },
+      resolvedLoras: [],
+      outputFormat: 'jpeg',
+      outputCompression: 88,
+    });
+    assert.equal(jpegPayload.output_format, 'jpeg');
+    assert.equal(jpegPayload.output_compression, 88);
+
+    const webpPayload = buildSdCppImgGenPayload({
+      settings: makeBaseSettings(),
+      params: { prompt: 'sunlit garden' },
+      usedSeed: 7,
+      selectedModel: { kind: 'checkpoint', name: 'SDXL' },
+      resolvedLoras: [],
+      outputFormat: 'webp',
+    });
+    assert.equal(webpPayload.output_format, 'webp');
+    assert.equal(webpPayload.output_compression, 95);
   });
 
   it('MS-16: residual job drain delay ramps adaptively 100ms -> 150ms -> 250ms', () => {

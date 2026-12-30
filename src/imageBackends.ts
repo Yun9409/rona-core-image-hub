@@ -3729,6 +3729,30 @@ export function resolveSdCppPreviewInterval(
   return defaultInterval;
 }
 
+export function resolveSdCppOutputOptions(
+  formatRaw?: string,
+  quality?: number
+): { output_format: 'png' | 'jpeg' | 'webp'; output_compression?: number } {
+  const norm = String(formatRaw || 'png').trim().toLowerCase();
+  const format: 'png' | 'jpeg' | 'webp' =
+    norm === 'jpg' || norm === 'jpeg'
+      ? 'jpeg'
+      : norm === 'webp'
+        ? 'webp'
+        : 'png';
+  if (format === 'png') {
+    // PNG is always lossless in stable-diffusion.cpp sd-server (server default output_compression=100);
+    // do not transmit a lossy quality value such as 25 for PNG outputs.
+    return { output_format: 'png' };
+  }
+  const fallbackQuality = format === 'webp' ? 95 : 92;
+  const clamped =
+    typeof quality === 'number' && Number.isFinite(quality)
+      ? Math.max(1, Math.min(100, Math.round(quality)))
+      : fallbackQuality;
+  return { output_format: format, output_compression: clamped };
+}
+
 export function buildSdCppImgGenPayload(options: {
   settings: EngineSettings;
   params: GenerateImageParams;
@@ -3742,6 +3766,8 @@ export function buildSdCppImgGenPayload(options: {
   serverReused?: boolean;
   activeBackendLabel?: string;
   isNativeLoopback?: boolean;
+  outputFormat?: 'png' | 'jpeg' | 'webp';
+  outputCompression?: number;
 }): Record<string, unknown> {
   const {
     settings,
@@ -3756,6 +3782,8 @@ export function buildSdCppImgGenPayload(options: {
     serverReused,
     activeBackendLabel,
     isNativeLoopback,
+    outputFormat,
+    outputCompression,
   } = options;
   const sdStudio = resolveSdStudioSettings(settings.sdStudio);
   const showPreview = sdStudio.showDiffusionProcess ?? true;
@@ -3855,6 +3883,7 @@ export function buildSdCppImgGenPayload(options: {
       ? Math.max(4, steps)
       : resolveSdCppPreviewInterval(settings.sdStudio?.previewStride, steps, isNativeLoopback);
 
+  const outputOptions = resolveSdCppOutputOptions(outputFormat, outputCompression);
   const payload: Record<string, unknown> = {
     prompt: basePrompt,
     negative_prompt: negPrompt,
@@ -3863,8 +3892,7 @@ export function buildSdCppImgGenPayload(options: {
     seed: usedSeed,
     batch_count: Math.max(1, Math.min(8, Math.round(params.batchCount ?? 1))),
     embed_image_metadata: true,
-    output_format: 'png',
-    output_compression: 25,
+    ...outputOptions,
     preview: effectivePreview,
     preview_interval: effectivePreviewInterval,
     sample_params: sampleParams,
