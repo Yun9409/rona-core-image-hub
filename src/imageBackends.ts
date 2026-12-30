@@ -3456,6 +3456,7 @@ async function ensureEmbeddedLocalSdServer(
     forceCpu?: boolean;
     forceBackend?: 'hexagon' | 'opencl' | 'vulkan' | 'cpu';
     forceVaeOnCpu?: boolean;
+    cfgScale?: number;
   }
 ): Promise<{
   token: string;
@@ -3554,6 +3555,17 @@ async function ensureEmbeddedLocalSdServer(
       : `로컬 SD 엔진 (${selectedModel?.name || settings.sdModelName || `포트 ${port}`}) 준비 중...`,
   });
 
+  const resolvedCfgScale =
+    typeof runtimeOverrides?.cfgScale === 'number' &&
+    Number.isFinite(runtimeOverrides.cfgScale) &&
+    runtimeOverrides.cfgScale > 0
+      ? runtimeOverrides.cfgScale
+      : typeof settings.imgCfgScale === 'number' &&
+          Number.isFinite(settings.imgCfgScale) &&
+          settings.imgCfgScale > 0
+        ? settings.imgCfgScale
+        : undefined;
+
   const startRes = await KoraOnDevice.startSdServer({
     port,
     modelName: selectedModel?.name || settings.sdModelName || '',
@@ -3603,6 +3615,7 @@ async function ensureEmbeddedLocalSdServer(
     forceVaeOnCpu: Boolean(runtimeOverrides?.forceVaeOnCpu),
     vulkanSafeMode: Boolean(runtimeOverrides?.vulkanSafeMode),
     vulkanCompatLevel: runtimeOverrides?.vulkanCompatLevel,
+    cfgScale: resolvedCfgScale,
   });
 
   if (startRes?.localApiToken) {

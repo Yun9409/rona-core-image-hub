@@ -510,6 +510,7 @@ export interface StartSdServerParams {
   forceVaeOnCpu?: boolean;
   vulkanSafeMode?: boolean;
   vulkanCompatLevel?: 0 | 1 | 2;
+  cfgScale?: number;
 }
 
 export interface StartSdServerResult {
