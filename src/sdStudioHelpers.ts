@@ -2290,11 +2290,27 @@ export function resolveSdStudioSettings(raw?: Partial<SdStudioSettings>): SdStud
 }
 
 const DIT_MODEL_NAME_RE =
-  /\b(dit|flux|moss|qwen|z-?image|chroma|wan|ltx|lumina|hidream|anima|sd3|sd3\.5)\b/i;
+  /(?:^|[^a-z0-9])(dit|flux|moss(?:\s*image)?|qwen(?:\s*image)?|z[\s_-]*image|chroma|wan|ltx|lumina|hidream|anima|sd\s*3(?:\s*\.?\s*5)?)(?:[^a-z]|$)/i;
+
+export function normalizeModelIdentifierText(raw: string): string {
+  return String(raw || '')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .replace(/[_\-./\\]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function matchesDitModelName(text: string): boolean {
+  const norm = normalizeModelIdentifierText(text);
+  if (!norm) return false;
+  return DIT_MODEL_NAME_RE.test(norm);
+}
 
 export function isDitModelCandidate(input: {
   kind?: SdModelKind;
   name?: string;
+  baseModel?: string;
   diffusionModelPath?: string;
   checkpointPath?: string;
   tags?: string[];
@@ -2304,8 +2320,8 @@ export function isDitModelCandidate(input: {
   if (Array.isArray(input.tags) && input.tags.some((t) => t.trim().toLowerCase() === 'dit')) {
     return true;
   }
-  const haystack = `${input.name || ''} ${input.diffusionModelPath || ''}`;
-  return DIT_MODEL_NAME_RE.test(haystack);
+  const haystack = `${input.baseModel || ''} ${input.name || ''} ${input.diffusionModelPath || ''} ${input.checkpointPath || ''}`;
+  return matchesDitModelName(haystack);
 }
 
 export function createSdModelConfig(
@@ -2885,11 +2901,11 @@ export function createDefaultSdModelWorkState(
     .filter(Boolean)
     .join(' ')
     .toLowerCase();
-  const normHaystack = rawHaystack.replace(/[_\-./\\]+/g, ' ');
+  const normHaystack = normalizeModelIdentifierText(rawHaystack).toLowerCase();
   const isApiModel = model?.kind === 'api' || family === 'api';
   const hasKlein = !isApiModel && /\bklein\b/.test(normHaystack);
-  const hasQwen = !isApiModel && /\bqwen\b/.test(normHaystack);
-  const hasMoss = !isApiModel && (family === 'moss' || /\bmoss\b/.test(normHaystack));
+  const hasQwen = !isApiModel && /(?:^|[^a-z0-9])qwen(?:\s*image)?(?:[^a-z]|$)/.test(normHaystack);
+  const hasMoss = !isApiModel && (family === 'moss' || /(?:^|[^a-z0-9])moss(?:\s*image)?(?:[^a-z]|$)/.test(normHaystack));
   const hasAnima = !isApiModel && /\banima\b/.test(normHaystack);
   const hasTurbo = !isApiModel && /\bturbo\b/.test(normHaystack);
   const hasMossFast =

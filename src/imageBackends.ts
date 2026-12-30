@@ -568,13 +568,13 @@ function createAbortError(): Error {
 async function imageFetchOnce(
   url: string,
   init: RequestInit,
-  timeoutMs = 180000,
+  timeoutMs = 0,
   externalSignal?: AbortSignal
 ): Promise<Response> {
   if (externalSignal?.aborted) {
     throw createAbortError();
   }
-  const hasTimeout = typeof timeoutMs === 'number' && timeoutMs > 0;
+  const hasTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0;
 
   if (isNativeAndroidApp()) {
     if (url.toLowerCase().startsWith('http://') && !isPrivateOrLocalCleartextAllowed(url)) {
@@ -606,32 +606,51 @@ async function imageFetchOnce(
     const { signal: _ignored, ...cleanInit } = init;
     void _ignored;
     return new Promise<Response>((resolve, reject) => {
-      const timer = hasTimeout
-        ? setTimeout(
-            () => reject(new Error(`요청 시간 초과 (${Math.round(timeoutMs / 1000)}초)`)),
-            timeoutMs
-          )
-        : null;
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
       const cleanup = () => {
-        if (timer !== null) clearTimeout(timer);
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
         if (externalSignal) externalSignal.removeEventListener('abort', onAbort);
       };
-      const onAbort = () => {
+      const finishResolve = (res: Response) => {
+        if (settled) {
+          try {
+            void res.body?.cancel?.();
+          } catch {
+            // ignore late response body cancel failure
+          }
+          return;
+        }
+        settled = true;
         cleanup();
-        reject(createAbortError());
+        resolve(res);
       };
+      const finishReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+      const onAbort = () => {
+        finishReject(createAbortError());
+      };
+      if (hasTimeout) {
+        timer = setTimeout(
+          () => finishReject(new Error(`요청 시간 초과 (${Math.round(timeoutMs / 1000)}초)`)),
+          timeoutMs
+        );
+      }
       if (externalSignal) {
+        if (externalSignal.aborted) {
+          finishReject(createAbortError());
+          return;
+        }
         externalSignal.addEventListener('abort', onAbort, { once: true });
       }
-      fetch(url, cleanInit)
-        .then((res) => {
-          cleanup();
-          resolve(res);
-        })
-        .catch((err) => {
-          cleanup();
-          reject(err);
-        });
+      fetch(url, cleanInit).then(finishResolve, finishReject);
     });
   }
 
@@ -658,7 +677,7 @@ async function imageFetchOnce(
 async function imageFetch(
   url: string,
   init: RequestInit,
-  timeoutMs = 180000,
+  timeoutMs = 0,
   externalSignal?: AbortSignal
 ): Promise<Response> {
   const effectiveUrl = resolveEffectiveHttpUrl(url);
@@ -801,7 +820,7 @@ export async function resolveRemoteOrJsonCall(options: {
     payload,
     expectBinary = false,
     noCache = false,
-    timeoutMs = 180000,
+    timeoutMs = 0,
     signal,
   } = options;
 
@@ -853,14 +872,17 @@ export async function resolveRemoteOrJsonCall(options: {
             }
             signal.addEventListener('abort', onAbort, { once: true });
           }
+          const nativeConnectTimeout =
+            timeoutMs > 0 ? Math.min(timeoutMs, 60000) : 60000;
+          const nativeReadTimeout = timeoutMs > 0 ? timeoutMs : 600000;
           CapacitorHttp.request({
             url: effectiveUrl,
             method: 'POST',
             headers,
             data: payload,
             responseType: 'arraybuffer',
-            connectTimeout: Math.min(timeoutMs, 60000),
-            readTimeout: timeoutMs,
+            connectTimeout: nativeConnectTimeout,
+            readTimeout: nativeReadTimeout,
           }).then(
             (res) => {
               if (signal) signal.removeEventListener('abort', onAbort);
@@ -1485,7 +1507,7 @@ async function generateViaChatMultimodal(
       token: cleanToken,
       extraHeaders,
       payload: basePayload,
-      timeoutMs: 180000,
+      timeoutMs: isLocalOrLanUrl(completionsUrl) ? 0 : 300000,
       signal: params.signal,
     });
   } catch (err) {
@@ -1498,7 +1520,7 @@ async function generateViaChatMultimodal(
         token: cleanToken,
         extraHeaders,
         payload: { ...basePayload, modalities: ['image'] },
-        timeoutMs: 180000,
+        timeoutMs: isLocalOrLanUrl(completionsUrl) ? 0 : 300000,
         signal: params.signal,
       });
     } else if (errStatus === 401 || errStatus === 403 || /401|403|인증이 필요|접근 권한이 없/.test(msg)) {
@@ -1625,7 +1647,7 @@ async function generateViaNovelAi(
         parameters,
       },
       expectBinary: true,
-      timeoutMs: 180000,
+      timeoutMs: isLocalOrLanUrl(targetUrl) ? 0 : 300000,
       signal: params.signal,
     });
   } catch (err) {
@@ -1738,7 +1760,7 @@ async function generateViaOpenAiImages(
     token,
     extraHeaders,
     payload,
-    timeoutMs: 180000,
+    timeoutMs: isLocalOrLanUrl(targetUrl) ? 0 : 300000,
     signal: params.signal,
   });
 
@@ -1817,7 +1839,7 @@ async function generateViaGeminiRest(
           aspectRatio,
         },
       },
-      timeoutMs: 120000,
+      timeoutMs: isLocalOrLanUrl(targetUrl) ? 0 : 300000,
       signal: params.signal,
     });
     const pred = (
@@ -1862,7 +1884,7 @@ async function generateViaGeminiRest(
         imageConfig: { aspectRatio },
       },
     },
-    timeoutMs: 120000,
+    timeoutMs: isLocalOrLanUrl(targetUrl) ? 0 : 300000,
     signal: params.signal,
   });
 
@@ -4450,7 +4472,7 @@ async function generateViaNativeSdCpp(options: {
       token,
       extraHeaders,
       payload,
-      timeoutMs: 15000,
+      timeoutMs: 60000,
       signal: params.signal,
     });
   } catch (submitErr) {
@@ -4470,7 +4492,7 @@ async function generateViaNativeSdCpp(options: {
         token,
         extraHeaders,
         payload,
-        timeoutMs: 15000,
+        timeoutMs: 60000,
         signal: params.signal,
       });
     } else {
@@ -4583,7 +4605,7 @@ async function generateViaNativeSdCpp(options: {
           ? KoraOnDevice.pollSdJob({
               url: pollUrl,
               token,
-              timeoutMs: 15000,
+              timeoutMs: 25000,
               saveCompletedToDisk: true,
               lastPreviewKey: lastPreviewStepKey || undefined,
             }).then((r) => ({ ok: true as const, data: r }))
@@ -4593,7 +4615,7 @@ async function generateViaNativeSdCpp(options: {
               token,
               extraHeaders,
               noCache: true,
-              timeoutMs: 5000,
+              timeoutMs: 20000,
               signal: params.signal,
             }).then((r) => ({ ok: true as const, data: r.data }))
         ).catch((e) => ({ ok: false as const, err: e })),
@@ -5628,7 +5650,7 @@ async function applyRemoteSdApiAutoUpscale(options: {
         upscaling_resize: targetScale,
         upscaler_1: selectedUpscaler,
       },
-      timeoutMs: 120000,
+      timeoutMs: isLocalOrLanUrl(rootBase) ? 0 : 300000,
       signal: params.signal,
     });
     const upData = upscaleRes.data as { image?: string } | undefined;
@@ -5759,7 +5781,7 @@ export async function applyLocalSdCppAutoUpscale(options: {
             output_format: format,
             output_compression: format === 'webp' ? 95 : 100,
           },
-          timeoutMs: 180000,
+          timeoutMs: 0,
           signal: params.signal,
         });
 

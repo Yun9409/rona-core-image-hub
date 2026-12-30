@@ -14,6 +14,7 @@ import {
   getErrorHttpStatus,
   HTML_RESPONSE_ERROR_MESSAGE,
   isLikelyHtmlResponse,
+  matchesDitModelName,
   normalizeLoraTriggerWords,
   parseSafeJsonResponse,
 } from './sdStudioHelpers';
@@ -1353,9 +1354,8 @@ export function classifyHuggingFaceFile(
   }
 
   const isDit =
-    /\b(dit|flux|moss|qwen[-_ ]?image|z[-_ ]?image|chroma|wan|ltx|lumina|hidream|anima|sd3)\b/i.test(
-      `${lowerRepo} ${lowerPath} ${normTags.join(' ')}`
-    ) || baseName.endsWith('.gguf');
+    matchesDitModelName(`${repoId} ${filePath} ${normTags.join(' ')}`) ||
+    baseName.endsWith('.gguf');
 
   if (isDit) {
     return {
@@ -2093,7 +2093,7 @@ export interface CivitaiModelSearchItem {
   versions: CivitaiModelVersionItem[];
 }
 
-function classifyCivitaiTarget(
+export function classifyCivitaiTarget(
   civitaiType: string,
   baseModel: string,
   modelName: string,
@@ -2139,10 +2139,10 @@ function classifyCivitaiTarget(
     };
   }
 
-  const hay = `${baseModel} ${modelName} ${fileName}`.toLowerCase();
+  const hay = `${baseModel} ${modelName} ${fileName}`;
   const isDit =
-    /\b(flux|sd\s*3|sd3|wan|chroma|qwen|moss|z-?image|lumina|hidream|anima|dit)\b/i.test(hay) ||
-    fileName.toLowerCase().endsWith('.gguf');
+    matchesDitModelName(hay) ||
+    fileName.trim().toLowerCase().endsWith('.gguf');
 
   if (isDit) {
     return {
